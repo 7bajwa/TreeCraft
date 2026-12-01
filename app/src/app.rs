@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::math::V3;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use web_time::Instant;
 
 pub const VERSION: &str = "0.4.3";
 
@@ -613,36 +613,52 @@ impl TreeCraft {
     }
 
     fn open(&mut self) {
-        let Some(p) = rfd::FileDialog::new().add_filter("Trees", &["tcraft", "spm"]).add_filter("TreeCraft tree", &["tcraft"]).add_filter("SPM model", &["spm"]).pick_file() else { return };
-        self.open_path(p);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(p) = rfd::FileDialog::new().add_filter("Trees", &["tcraft", "spm"]).add_filter("TreeCraft tree", &["tcraft"]).add_filter("SPM model", &["spm"]).pick_file() else { return };
+            self.open_path(p);
+        }
     }
 
     fn save(&mut self, ask: bool) {
-        let path = match (&self.path, ask) {
-            (Some(p), false) => p.clone(),
-            _ => match rfd::FileDialog::new().add_filter("TreeCraft tree", &["tcraft"]).set_file_name(format!("{}.tcraft", self.doc.name)).save_file() {
-                Some(p) => p,
-                None => return,
-            },
-        };
-        let mut out = self.doc.clone();
-        prepare_external_data(&mut out, &path);
-        let text = serde_json::to_string(&out).expect("doc serializes");
-        match std::fs::write(&path, text) {
-            Ok(()) => {
-                self.say(format!("Saved {}", path.display()));
-                self.saved = self.doc.clone();
-                self.path = Some(path);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ask;
+            self.say("Saving is not available in the browser demo.");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = match (&self.path, ask) {
+                (Some(p), false) => p.clone(),
+                _ => match rfd::FileDialog::new().add_filter("TreeCraft tree", &["tcraft"]).set_file_name(format!("{}.tcraft", self.doc.name)).save_file() {
+                    Some(p) => p,
+                    None => return,
+                },
+            };
+            let mut out = self.doc.clone();
+            prepare_external_data(&mut out, &path);
+            let text = serde_json::to_string(&out).expect("doc serializes");
+            match std::fs::write(&path, text) {
+                Ok(()) => {
+                    self.say(format!("Saved {}", path.display()));
+                    self.saved = self.doc.clone();
+                    self.path = Some(path);
+                }
+                Err(e) => self.say(format!("Couldn't save {}: {e}", path.display())),
             }
-            Err(e) => self.say(format!("Couldn't save {}: {e}", path.display())),
         }
     }
 
     fn export_obj(&mut self) {
-        let Some(p) = rfd::FileDialog::new().add_filter("Wavefront OBJ", &["obj"]).set_file_name(format!("{}.obj", self.doc.name)).save_file() else { return };
-        match std::fs::write(&p, gen::to_obj(&self.doc, &self.mesh)) {
-            Ok(()) => self.say(format!("Exported {} triangles to {}", self.mesh.tris.len(), p.display())),
-            Err(e) => self.say(format!("Export failed: {e}")),
+        #[cfg(target_arch = "wasm32")]
+        self.say("Exporting is not available in the browser demo.");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(p) = rfd::FileDialog::new().add_filter("Wavefront OBJ", &["obj"]).set_file_name(format!("{}.obj", self.doc.name)).save_file() else { return };
+            match std::fs::write(&p, gen::to_obj(&self.doc, &self.mesh)) {
+                Ok(()) => self.say(format!("Exported {} triangles to {}", self.mesh.tris.len(), p.display())),
+                Err(e) => self.say(format!("Export failed: {e}")),
+            }
         }
     }
 
@@ -885,6 +901,7 @@ impl TreeCraft {
         });
         ui.separator();
         if ui.button("From file...").clicked() {
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(p) = rfd::FileDialog::new().add_filter("Generator template", &["stt"]).pick_file() {
                 self.add_template(&p, false);
             }
@@ -897,6 +914,7 @@ impl TreeCraft {
         let sc = |t: &str, k: &str| egui::Button::new(t).shortcut_text(k);
         ui.menu_button("Add geometry to selected", |ui| self.add_menu(ui));
         if ui.add_enabled(has, egui::Button::new("Save selected as template...")).clicked() {
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(p) = rfd::FileDialog::new().add_filter("TreeCraft tree", &["tcraft"]).save_file() {
                 let mut d = self.doc.clone();
                 let keep = d.subtree_ids(self.selected.unwrap());
@@ -3291,6 +3309,7 @@ impl TreeCraft {
                                 open_folder(&self.library);
                             }
                             if ui.button("Choose folder...").clicked() {
+                                #[cfg(not(target_arch = "wasm32"))]
                                 if let Some(d) = rfd::FileDialog::new().pick_folder() {
                                     seed_library(&d);
                                     self.library = d;

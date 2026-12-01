@@ -328,7 +328,14 @@ pub fn editors(ui: &mut egui::Ui, doc: &mut Doc, st: &mut EditorState, pics: &Pi
 }
 
 fn pick_image() -> Option<String> {
-    rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "tga", "bmp"]).pick_file().map(|p| p.display().to_string())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "tga", "bmp"]).pick_file().map(|p| p.display().to_string())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
 }
 
 fn materials(ui: &mut egui::Ui, doc: &mut Doc, st: &mut EditorState, pics: &Pics) -> bool {
@@ -1870,6 +1877,7 @@ pub fn import_obj(path: &std::path::Path) -> Result<Vec<[f32; 2]>, String> {
     Ok(out)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn obj_dialog() -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter("Wavefront OBJ mesh", &["obj"])
 }
@@ -2075,6 +2083,7 @@ fn meshes(ui: &mut egui::Ui, doc: &mut Doc, st: &mut EditorState, pics: &Pics) -
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Convert to mesh…").on_hover_text("Save this slot's cutout as an OBJ mesh file").clicked() {
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let Some(path) = obj_dialog().set_file_name(format!("{} {}.obj", m.name, LOD_NAMES[l])).save_file() {
                         st.note = Some(match export_obj(m, l, &path) {
                             Ok(()) => format!("Saved {}.", path.display()),
@@ -2084,6 +2093,7 @@ fn meshes(ui: &mut egui::Ui, doc: &mut Doc, st: &mut EditorState, pics: &Pics) -
                     st.import_ask = None;
                 }
                 if ui.button("Import mesh…").on_hover_text("Pick an OBJ mesh for this slot; closing the picker leaves the slot empty").clicked() {
+                    #[cfg(not(target_arch = "wasm32"))]
                     match obj_dialog().pick_file() {
                         Some(path) => match import_obj(&path) {
                             Ok(pts) => {
@@ -2626,6 +2636,7 @@ pub fn edit_mesh_window(ctx: &egui::Context, st: &mut EditorState, doc: &Doc, pi
                 });
                 pill(ui, |ui| {
                     if act_btn(ui, "📂", "Import a mesh (OBJ) into the scene") {
+                        #[cfg(not(target_arch = "wasm32"))]
                         if let Some(path) = obj_dialog().pick_file() {
                             match import_obj(&path) {
                                 Ok(pts) => {
@@ -2641,6 +2652,7 @@ pub fn edit_mesh_window(ctx: &egui::Context, st: &mut EditorState, doc: &Doc, pi
                         }
                     }
                     if act_btn(ui, "💾", "Export the scene's cutout as a mesh (OBJ)") {
+                        #[cfg(not(target_arch = "wasm32"))]
                         if let Some(path) = obj_dialog().set_file_name(format!("{}.obj", ed.mesh.name)).save_file() {
                             message = Some(match export_obj(&ed.scene, 0, &path) {
                                 Ok(()) => format!("Saved {}.", path.display()),
