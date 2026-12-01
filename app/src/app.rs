@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-pub const VERSION: &str = "0.4.4";
+pub const VERSION: &str = "0.4.3";
 
 /// Saved preferences (written to LOCALAPPDATA/TreeCraft/prefs.json).
 #[derive(serde::Serialize, serde::Deserialize)]
