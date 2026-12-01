@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>TreeCraft — procedural tree modeler</title>
-<meta name="description" content="TreeCraft is a procedural tree modeler: design trees node by node with a live CPU renderer. Download for Windows or try it in your browser.">
+<meta name="description" content="TreeCraft is a professional procedural tree modeler: design trees node by node with a live renderer, forces, displacement, wind and OBJ export. Download for Windows or try it in your browser.">
 <meta property="og:title" content="TreeCraft — procedural tree modeler">
-<meta property="og:description" content="Design trees node by node with a live renderer. Download or try in the browser.">
+<meta property="og:description" content="Design production-ready trees node by node, in real time. Download or try in the browser.">
 <meta property="og:image" content="assets/hero.jpg">
 <link rel="stylesheet" href="style.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3C10 3 7 8 9 13c-3 0-5 3-3 6 2 2 5 1 6-1v9h2v-7c2 2 6 2 7-1 3 0 5-3 3-6 2-5-2-10-8-10z' fill='%236cc04a'/%3E%3C/svg%3E">
@@ -21,6 +21,7 @@
     <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
     <nav class="nav-links" id="menu">
       <a href="index.html#features">Features</a>
+      <a href="index.html#examples">Examples</a>
       <a href="docs.html">Docs</a>
       <a href="try.html">Try in browser</a>
       <a href="https://github.com/fpc-art/TreeCraft">GitHub</a>
@@ -31,43 +32,91 @@
 
 <main>
   <section class="wrap hero">
-    <h1>Grow trees, node by node.</h1>
-    <p class="lead">TreeCraft is a procedural tree modeler. Build a tree from a live node graph — trunk, branches, leaves, forces and wind — and watch it rebuild as you edit. Inspired by SpeedTree, free and open.</p>
+    <p class="eyebrow">Procedural tree modeler</p>
+    <h1>Production-ready trees,<br>built in real time.</h1>
+    <p class="lead">TreeCraft turns a node graph into a finished tree — trunk, branches, leaves, forces, wind and materials — and rebuilds it live as you work. A fast, focused modeler inspired by SpeedTree, free and open.</p>
     <div class="btns">
       <a class="btn btn-primary" href="https://github.com/fpc-art/TreeCraft/releases/latest">⬇ Get it now — Windows</a>
       <a class="btn btn-ghost" href="try.html">▶ Try in browser</a>
       <a class="btn btn-ghost" href="docs.html">📖 Documentation</a>
     </div>
-    <div class="shot"><img src="assets/hero.jpg" alt="TreeCraft modeling a broadleaf tree" width="1600" height="900"></div>
+    <div class="window">
+      <div class="bar"><i></i><i></i><i></i><span>TreeCraft — Broadleaf</span></div>
+      <img src="assets/hero.jpg" alt="TreeCraft modeling a broadleaf tree with the node graph, properties and live viewport" width="1600" height="900">
+    </div>
+    <div class="chips">
+      <span class="chip"><b>Real-time</b> node graph</span>
+      <span class="chip"><b>Forces</b> &amp; collisions</span>
+      <span class="chip"><b>Displacement</b> layers</span>
+      <span class="chip"><b>Wind</b> with bones</span>
+      <span class="chip"><b>OBJ</b> export</span>
+      <span class="chip"><b>Open</b> source</span>
+    </div>
   </section>
 
   <section class="wrap section" id="features">
-    <h2 class="center">Everything you need to grow a tree</h2>
-    <p class="sub">A node graph drives it all. Every value is live, every setting works.</p>
-    <div class="grid">
-      <div class="card"><span class="ic">🌱</span><h3>Node-graph generators</h3><p>Trunk, branches, leaves, fronds, roots, knots and more, arranged in a live graph and rebuilt as you edit.</p></div>
-      <div class="card"><span class="ic">🍃</span><h3>Spine &amp; bifurcation</h3><p>Length, radius, gravity, noise, path, twist and break — plus bifurcation, where a branch forks into two arms.</p></div>
-      <div class="card"><span class="ic">🧲</span><h3>Forces &amp; collisions</h3><p>Direction, magnet, gnarl, twist, curl, planar and seasonal forces, with colliders. Move, rotate and scale them with a gizmo.</p></div>
-      <div class="card"><span class="ic">⛰</span><h3>Displacement layers</h3><p>Stack several displacement maps on a branch, each with its own picture and settings.</p></div>
-      <div class="card"><span class="ic">💨</span><h3>Wind</h3><p>Preview sway in the viewport, with bones and joints for export and animation.</p></div>
-      <div class="card"><span class="ic">📦</span><h3>Export &amp; embed</h3><p>Export to OBJ. External data embeds textures in the file, or keeps them beside it.</p></div>
+    <h2 class="center">A complete modeling pipeline</h2>
+    <p class="sub">Every generator, every value, live — no bake step, no black boxes.</p>
+
+    <div class="feature-row">
+      <div class="feature-txt">
+        <p class="eyebrow">Node graph</p>
+        <h3>Build the whole tree from a graph</h3>
+        <p>Trunk, branches, leaves, fronds and roots are generators wired into a graph. Select one, change a value, and the tree rebuilds instantly. Re-parent by dragging, and edit a single branch in Instance mode.</p>
+        <ul>
+          <li>Absolute, proportional, stepped and phyllotaxy distribution</li>
+          <li>Spine shaping: gravity, noise, path, twist, break</li>
+          <li>Bifurcation — a branch forks into two arms</li>
+        </ul>
+      </div>
+      <div class="feature-img"><img src="assets/conifer.jpg" alt="Conifer built from the node graph" loading="lazy"></div>
+    </div>
+
+    <div class="feature-row">
+      <div class="feature-txt">
+        <p class="eyebrow">Forces &amp; physics</p>
+        <h3>Shape growth with forces and collisions</h3>
+        <p>Drop direction, magnet, gnarl, twist, curl, planar and seasonal forces into the scene, then move, rotate and scale them with a gizmo. Add colliders so branches grow around obstacles, and choose per generator which forces apply.</p>
+        <ul>
+          <li>On-screen gizmo and a full properties panel</li>
+          <li>Per-generator force slots</li>
+          <li>Sphere, box, capsule and convex-mesh colliders</li>
+        </ul>
+      </div>
+      <div class="feature-img"><img src="assets/palm.jpg" alt="Palm tree shaped by forces" loading="lazy"></div>
+    </div>
+
+    <div class="feature-row">
+      <div class="feature-txt">
+        <p class="eyebrow">Detail &amp; output</p>
+        <h3>Displacement, wind and clean export</h3>
+        <p>Stack multiple displacement layers on a branch for bark and surface detail. Preview wind sway in the viewport, add bones and joints for animation, and export the mesh to OBJ. Textures embed in the file, so projects move in one piece.</p>
+        <ul>
+          <li>Multiple displacement layers per branch</li>
+          <li>Wind with vertex attributes or bones</li>
+          <li>OBJ export · embedded or external textures</li>
+        </ul>
+      </div>
+      <div class="feature-img"><img src="assets/grass.jpg" alt="Grass clump with displacement detail" loading="lazy"></div>
     </div>
   </section>
 
-  <section class="wrap section">
-    <h2 class="center">Built-in templates</h2>
-    <p class="sub">Start from a preset and make it yours.</p>
-    <div class="gallery">
-      <figure><img src="assets/hero.jpg" alt="Broadleaf tree"><figcaption>Broadleaf</figcaption></figure>
-      <figure><img src="assets/conifer.jpg" alt="Conifer tree"><figcaption>Conifer</figcaption></figure>
-      <figure><img src="assets/palm.jpg" alt="Palm tree"><figcaption>Palm</figcaption></figure>
+  <section class="wrap section" id="examples">
+    <h2 class="center">Start from an example</h2>
+    <p class="sub">Open any template and make it yours. Soon you'll open these straight in the browser — no install.</p>
+    <div class="examples">
+      <div class="example"><img src="assets/hero.jpg" alt="Broadleaf" loading="lazy"><div class="ex-b"><b>Broadleaf</b><a href="try.html">Open ▶</a></div></div>
+      <div class="example"><img src="assets/conifer.jpg" alt="Conifer" loading="lazy"><div class="ex-b"><b>Conifer</b><a href="try.html">Open ▶</a></div></div>
+      <div class="example"><img src="assets/palm.jpg" alt="Palm" loading="lazy"><div class="ex-b"><b>Palm</b><a href="try.html">Open ▶</a></div></div>
+      <div class="example"><img src="assets/grass.jpg" alt="Grass" loading="lazy"><div class="ex-b"><b>Grass</b><a href="try.html">Open ▶</a></div></div>
     </div>
+    <p class="sub" style="margin-top:24px">More examples and screenshots are on the way.</p>
   </section>
 
   <section class="section band">
     <div class="wrap" style="text-align:center">
       <h2 class="center">Get TreeCraft</h2>
-      <p class="sub">Download the Windows build, or try the web version right in your browser — works on tablets too.</p>
+      <p class="sub">Download the Windows build, or try the web version right in your browser — tablets included.</p>
       <div class="btns">
         <a class="btn btn-primary" href="https://github.com/fpc-art/TreeCraft/releases/latest">⬇ Download for Windows</a>
         <a class="btn btn-ghost" href="try.html">▶ Try in browser</a>
@@ -85,10 +134,7 @@
 
 <script>
   var t = document.querySelector('.nav-toggle'), m = document.getElementById('menu');
-  t.addEventListener('click', function () {
-    var open = m.classList.toggle('open');
-    t.setAttribute('aria-expanded', open ? 'true' : 'false');
-  });
+  t.addEventListener('click', function () { var o = m.classList.toggle('open'); t.setAttribute('aria-expanded', o ? 'true' : 'false'); });
   m.addEventListener('click', function (e) { if (e.target.tagName === 'A') m.classList.remove('open'); });
 </script>
 </body>
