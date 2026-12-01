@@ -302,6 +302,57 @@ fn row_ui(ui: &mut egui::Ui, g: &mut Gen, row: &Row, c: &Ctx) -> (bool, Option<b
                         changed |= ui.selectable_value(&mut g.disp_map, Some(k), n).changed();
                     }
                 });
+                // Extra displacement layers: a list box; click one to edit its properties below.
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Extra displacement layers").size(11.5).weak());
+                let mut sel = ui.data_mut(|d| d.get_temp::<usize>(id.with("dispsel")).unwrap_or(0));
+                egui::Frame::group(ui.style()).inner_margin(4.0).show(ui, |ui| {
+                    ui.set_min_width((w - 10.0).max(60.0));
+                    if g.disp_layers.is_empty() {
+                        ui.label(egui::RichText::new("None — press ➕ to add one").size(11.0).weak());
+                    }
+                    for li in 0..g.disp_layers.len() {
+                        let nm = g.disp_layers[li].map.and_then(|i| c.displacements.get(i).cloned()).unwrap_or_else(|| "Noise".to_string());
+                        if ui.selectable_label(sel == li, format!("Displacement {} — {nm}", li + 1)).clicked() {
+                            sel = li;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("➕").on_hover_text("Add a displacement layer").clicked() {
+                        g.disp_layers.push(crate::model::DispLayer::default());
+                        sel = g.disp_layers.len() - 1;
+                        changed = true;
+                    }
+                    if ui.add_enabled(!g.disp_layers.is_empty(), egui::Button::new("➖")).on_hover_text("Remove the selected layer").clicked() && sel < g.disp_layers.len() {
+                        g.disp_layers.remove(sel);
+                        sel = sel.saturating_sub(1);
+                        changed = true;
+                    }
+                });
+                if let Some(layer) = g.disp_layers.get_mut(sel) {
+                    let lt = layer.map.and_then(|i| c.displacements.get(i).cloned()).unwrap_or_else(|| "Noise".to_string());
+                    ui.horizontal(|ui| {
+                        ui.label("Map");
+                        egui::ComboBox::from_id_salt(id.with("displayermap")).width((w - 80.0).max(40.0)).selected_text(lt).show_ui(ui, |ui| {
+                            changed |= ui.selectable_value(&mut layer.map, None, "Noise").changed();
+                            for (k, n) in c.displacements.iter().enumerate() {
+                                changed |= ui.selectable_value(&mut layer.map, Some(k), n).changed();
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Amount");
+                        changed |= ui.add(egui::DragValue::new(&mut layer.amount).speed(0.01).range(-5.0..=5.0)).changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("U scale");
+                        changed |= ui.add(egui::DragValue::new(&mut layer.u_scale).speed(0.02).range(0.01..=20.0)).changed();
+                        ui.label("V scale");
+                        changed |= ui.add(egui::DragValue::new(&mut layer.v_scale).speed(0.02).range(0.01..=20.0)).changed();
+                    });
+                }
+                ui.data_mut(|d| d.insert_temp(id.with("dispsel"), sel));
             }
             RowKind::Seasons => {
                 changed |= seasons_ui(ui, g, w);

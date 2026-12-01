@@ -1,7 +1,7 @@
 use crate::curve::{self, Curve};
 use crate::gen::{self, TreeMesh};
 use crate::math::v3;
-use crate::model::{self, Doc, Gen, Kind, Mode, ObjKind, SceneObj};
+use crate::model::{self, Doc, ExtData, Gen, Kind, Mode, ObjKind, SceneObj};
 use crate::panels::{self, EditorState, Pics};
 use crate::props::{self, PropState};
 use crate::render::{self, Camera, Shading};
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-pub const VERSION: &str = "0.4.1";
+pub const VERSION: &str = "0.4.4";
 
 /// Saved preferences (written to LOCALAPPDATA/TreeCraft/prefs.json).
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -36,6 +36,8 @@ struct Prefs {
     /// A library folder chosen in Preferences (startup files and samples).
     library: Option<String>,
     recent: Vec<String>,
+    /// Remembered curve-editor popup size.
+    curve_size: [f32; 2],
 }
 
 impl Default for Prefs {
@@ -57,6 +59,7 @@ impl Default for Prefs {
             start_on_launch: true,
             library: None,
             recent: vec![],
+            curve_size: [560.0, 340.0],
         }
     }
 }
@@ -235,6 +238,12 @@ pub struct TreeCraft {
     inst_gizmo: char,
     /// A gizmo drag in progress: handle and the instance edit when it started.
     gizmo_drag: Option<(usize, model::InstEdit)>,
+    /// A selected scene object (force/collision) by stable id; edited in the Properties panel.
+    selected_obj: Option<u32>,
+    /// Scene-object gizmo: W move, E rotate, R scale.
+    obj_gizmo: char,
+    /// Scene-object gizmo drag in progress: handle index and the object as it was when the drag began.
+    obj_drag: Option<(usize, SceneObj)>,
     /// Hand Draw tool and the stroke being drawn.
     hand_tool: usize,
     stroke: Vec<[f32; 3]>,
@@ -251,6 +260,8 @@ pub struct TreeCraft {
     editors: EditorState,
     pics: Pics,
     curve_edit: Option<CurveEdit>,
+    /// Remembered curve-editor popup size (persisted to prefs).
+    curve_size: [f32; 2],
     /// When the tree was last rebuilt (drags rebuild at most every 0.1 s).
     last_regen: f64,
     prefs_open: bool,
@@ -281,7 +292,10 @@ impl TreeCraft {
         apply_theme(&cc.egui_ctx, Theme::Blender);
         let library = prefs.library.as_ref().map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(default_library);
         seed_library(&library);
-        let doc = read_tcraft(&library.join("startup").join(format!("{start}.tcraft"))).unwrap_or_else(|_| model::template(start));
+        let mut doc = embedded_preset(start)
+            .or_else(|| read_tcraft(&library.join("startup").join(format!("{start}.tcraft"))).ok())
+            .unwrap_or_else(|| model::template(start));
+        migrate_doc(&mut doc);
         let log = vec![format!("TreeCraft {VERSION}"), String::new(), format!("Library: {}", library.display()), format!("Started from {start}."), "Ready.".into()];
         let mut app = TreeCraft {
             saved: doc.clone(),
@@ -327,6 +341,9 @@ impl TreeCraft {
             sel_inst: None,
             inst_gizmo: 'W',
             gizmo_drag: None,
+            selected_obj: None,
+            obj_gizmo: 'W',
+            obj_drag: None,
             hand_tool: 3,
             stroke: vec![],
             hand_drag: None,
@@ -337,6 +354,7 @@ impl TreeCraft {
             editors: EditorState::default(),
             pics: Pics::default(),
             curve_edit: None,
+            curve_size: [560.0, 340.0],
             last_regen: 0.0,
             prefs_open: false,
             prefs_cat: 0,
@@ -375,6 +393,7 @@ impl TreeCraft {
         app.gizmo = prefs.gizmo;
         app.cam.ortho = prefs.ortho;
         app.start_on_launch = prefs.start_on_launch;
+        app.curve_size = [prefs.curve_size[0].clamp(360.0, 1400.0), prefs.curve_size[1].clamp(260.0, 1000.0)];
         app.recent = prefs.recent.iter().map(PathBuf::from).collect();
         app.show_welcome = prefs.start_on_launch && app.shot.is_none();
         apply_theme(&cc.egui_ctx, app.theme);
@@ -400,6 +419,7 @@ impl TreeCraft {
             start_on_launch: self.start_on_launch,
             library: Some(self.library.display().to_string()),
             recent: self.recent.iter().map(|p| p.display().to_string()).collect(),
+            curve_size: self.curve_size,
         }
         .save();
     }
@@ -430,6 +450,8 @@ impl TreeCraft {
                 "Flake" => Kind::Flake,
                 "Zone" => Kind::Zone,
                 "Photogrammetry" => Kind::Photogrammetry,
+                "Bake" => Kind::Bake,
+                "Extend" => Kind::Extend,
                 "Leaf" => Kind::Leaf,
                 "Frond" => Kind::Frond,
                 _ => Kind::Branch,
@@ -532,7 +554,8 @@ impl TreeCraft {
         }
     }
 
-    fn load_doc(&mut self, doc: Doc, msg: String) {
+    fn load_doc(&mut self, mut doc: Doc, msg: String) {
+        migrate_doc(&mut doc);
         self.snapshot();
         self.saved = doc.clone();
         self.doc = doc;
@@ -602,7 +625,9 @@ impl TreeCraft {
                 None => return,
             },
         };
-        let text = serde_json::to_string(&self.doc).expect("doc serializes");
+        let mut out = self.doc.clone();
+        prepare_external_data(&mut out, &path);
+        let text = serde_json::to_string(&out).expect("doc serializes");
         match std::fs::write(&path, text) {
             Ok(()) => {
                 self.say(format!("Saved {}", path.display()));
@@ -674,6 +699,16 @@ impl TreeCraft {
     }
 
     fn delete_selected(&mut self) {
+        // A selected scene object (force/collision) is removed first.
+        if let Some(oid) = self.selected_obj {
+            if let Some(i) = self.doc.objects.iter().position(|o| o.id == oid) {
+                self.snapshot();
+                self.doc.objects.remove(i);
+                self.dirty = true;
+            }
+            self.selected_obj = None;
+            return;
+        }
         // Instance (Node) mode: Del removes the picked branch instance (it stops being generated).
         if self.edit_mode == 1 {
             if let Some((gid, key)) = self.sel_inst.and_then(|k| self.mesh.insts.get(&k).map(|i| (i.gen, k))) {
@@ -839,7 +874,14 @@ impl TreeCraft {
                 self.add_child(Kind::Photogrammetry, None);
                 ui.close();
             }
-
+            if ui.button("Bake").on_hover_text("Bake textures from part of the scan to reuse on other parts").clicked() {
+                self.add_child(Kind::Bake, None);
+                ui.close();
+            }
+            if ui.button("Extend").on_hover_text("Bridge tube growing branch/trunk out of the scan mesh, with mesh and material blend").clicked() {
+                self.add_child(Kind::Extend, None);
+                ui.close();
+            }
         });
         ui.separator();
         if ui.button("From file...").clicked() {
@@ -1062,6 +1104,13 @@ impl TreeCraft {
                     self.save(true);
                 }
                 ui.separator();
+                ui.menu_button("External data", |ui| {
+                    let m = &mut self.doc.external_data;
+                    ui.radio_value(m, ExtData::Embed, "Embed").on_hover_text("Store imported meshes and textures inside the .tcraft file");
+                    ui.radio_value(m, ExtData::NextToFile, "Next to file").on_hover_text("Copy resources into a folder beside the saved file");
+                    ui.radio_value(m, ExtData::ImportedFolder, "Imported folder").on_hover_text("Keep resources at their imported paths");
+                });
+                ui.separator();
                 if ui.button("Export mesh (OBJ)...").clicked() {
                     ui.close();
                     self.export_obj();
@@ -1259,7 +1308,6 @@ impl TreeCraft {
     /// Generation ▸ Objects (and the viewport's Objects): add forces and collision objects, and
     /// edit the ones there are.
     fn scene_objects_menu(&mut self, ui: &mut egui::Ui) {
-        let height = (self.mesh.max.y - self.mesh.min.y).max(1.0);
         let mut add = None;
         ui.menu_button("🧲 Forces", |ui| {
             for k in ObjKind::FORCES {
@@ -1290,97 +1338,220 @@ impl TreeCraft {
         .response
         .on_hover_text("Collision objects: branches grow around them");
         if let Some(k) = add {
-            let before = self.doc.clone();
-            let n = self.doc.objects.iter().filter(|o| o.kind == k).count() + 1;
-            let mut o = SceneObj::new(k, n, height);
-            self.fit_object(&mut o);
-            self.doc.objects.push(o);
-            self.undo.push(before);
-            self.redo.clear();
-            self.dirty = true;
-            self.say(format!("Added {} {n}.", k.label()));
+            self.add_object(k);
         }
         if self.doc.objects.is_empty() {
             return;
         }
         ui.separator();
-        let mut remove = None;
-        let mut refit = None;
-        let mut changed = false;
-        let range = height * 2.0;
-        for (i, o) in self.doc.objects.iter_mut().enumerate() {
-            ui.menu_button(format!("{} {}", if o.kind.is_force() { "🧲" } else { "⛔" }, o.name), |ui| {
-                ui.label(RichText::new(o.kind.tip()).size(11.5).weak());
-                changed |= ui.checkbox(&mut o.on, "On").changed();
-                ui.label("Position");
-                ui.horizontal(|ui| {
-                    for v in &mut o.pos {
-                        changed |= ui.add(egui::DragValue::new(v).speed(range * 0.005).range(-range..=range)).changed();
+        ui.label(RichText::new("Click one to select it; edit it in the Properties panel").size(11.0).weak());
+        let rows: Vec<(u32, String, bool)> = self.doc.objects.iter().map(|o| (o.id, format!("{} {} {}", if o.kind.is_force() { "🧲" } else { "⛔" }, o.name, if o.on { "" } else { "(off)" }), self.selected_obj == Some(o.id))).collect();
+        let mut pick = None;
+        for (oid, label, picked) in rows {
+            if ui.selectable_label(picked, label).clicked() {
+                pick = Some(oid);
+            }
+        }
+        if let Some(oid) = pick {
+            self.select_object(oid);
+            ui.close();
+        }
+    }
+
+    /// Select a scene object (force/collision) for editing in the Properties panel, clearing the
+    /// generator / instance selection so the panel shows the object.
+    fn select_object(&mut self, oid: u32) {
+        self.selected_obj = Some(oid);
+        self.selected = None;
+        self.sel_inst = None;
+    }
+
+    /// Add a force or collision object to the scene, select it, and (for forces) turn it on for the
+    /// generator being edited. Returns the new object's stable id.
+    fn add_object(&mut self, k: ObjKind) -> u32 {
+        let height = (self.mesh.max.y - self.mesh.min.y).max(1.0);
+        let before = self.doc.clone();
+        let n = self.doc.objects.iter().filter(|o| o.kind == k).count() + 1;
+        let mut o = SceneObj::new(k, n, height);
+        let id = self.doc.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+        o.id = id;
+        self.fit_object(&mut o);
+        self.doc.objects.push(o);
+        // Turn the new force on for the generator being edited; off for the rest.
+        if k.is_force() {
+            if let Some(sel) = self.selected {
+                if let Some(g) = self.doc.get_mut(sel) {
+                    if !g.forces.contains(&id) {
+                        g.forces.push(id);
+                    }
+                }
+            }
+        }
+        self.select_object(id);
+        self.undo.push(before);
+        self.redo.clear();
+        self.dirty = true;
+        self.say(format!("Added {} {n}.", k.label()));
+        id
+    }
+
+    /// Dropdown opened from the Tree node's force (🧲) / collision (⛔) icon: add a new one, or pick
+    /// an existing one to edit it in the Properties panel.
+    fn object_dropdown(&mut self, ui: &mut egui::Ui, forces: bool) {
+        let mut add = None;
+        ui.menu_button("➕ Add", |ui| {
+            if forces {
+                for k in ObjKind::FORCES {
+                    if ui.button(k.label()).on_hover_text(k.tip()).clicked() {
+                        add = Some(k);
+                        ui.close();
+                    }
+                }
+                ui.menu_button("⬢ Geometry", |ui| {
+                    for k in ObjKind::GEOMETRY {
+                        if ui.button(k.label()).on_hover_text(k.tip()).clicked() {
+                            add = Some(k);
+                            ui.close();
+                        }
                     }
                 });
-                if o.kind.uses_dir() {
-                    ui.label(if o.kind == ObjKind::Planar { "Plane normal" } else { "Direction" });
+            } else {
+                for k in ObjKind::COLLIDERS {
+                    if ui.button(k.label()).on_hover_text(k.tip()).clicked() {
+                        add = Some(k);
+                        ui.close();
+                    }
+                }
+            }
+        });
+        if let Some(k) = add {
+            self.add_object(k);
+            ui.close();
+            return;
+        }
+        let rows: Vec<(u32, String, bool)> = self.doc.objects.iter().filter(|o| o.kind.is_force() == forces).map(|o| (o.id, format!("{} {}", o.name, if o.on { "" } else { "(off)" }), self.selected_obj == Some(o.id))).collect();
+        if rows.is_empty() {
+            ui.label(RichText::new("None yet").size(11.0).weak());
+            return;
+        }
+        ui.separator();
+        for (oid, label, picked) in rows {
+            if ui.selectable_label(picked, label).clicked() {
+                self.select_object(oid);
+                ui.close();
+            }
+        }
+    }
+
+    /// Scene-object (force/collision) editor shown in the Properties panel when one is selected.
+    fn obj_props(&mut self, ui: &mut egui::Ui) {
+        let Some(oid) = self.selected_obj else { return };
+        let Some(i) = self.doc.objects.iter().position(|o| o.id == oid) else {
+            self.selected_obj = None;
+            return;
+        };
+        let height = (self.mesh.max.y - self.mesh.min.y).max(1.0);
+        let range = height * 2.0;
+        let kind = self.doc.objects[i].kind;
+        let before = self.doc.clone();
+        let mut changed = false;
+        let mut del = false;
+        let mut fit = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} {}", if kind.is_force() { "🧲" } else { "⛔" }, self.doc.objects[i].name)).size(15.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("✖").on_hover_text("Deselect").clicked() {
+                    self.selected_obj = None;
+                }
+            });
+        });
+        if self.selected_obj.is_none() {
+            return;
+        }
+        ui.label(RichText::new(kind.tip()).size(11.5).weak());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Gizmo").size(11.0).weak());
+            let mut g = self.obj_gizmo;
+            for (c, t) in [('W', "✥ Move"), ('E', "⟳ Rotate"), ('R', "⤢ Scale")] {
+                if ui.selectable_label(g == c, t).clicked() {
+                    g = c;
+                }
+            }
+            self.obj_gizmo = g;
+        });
+        ui.add_space(4.0);
+        {
+            let o = &mut self.doc.objects[i];
+            changed |= ui.checkbox(&mut o.on, "On").changed();
+            ui.label("Position");
+            ui.horizontal(|ui| {
+                for v in &mut o.pos {
+                    changed |= ui.add(egui::DragValue::new(v).speed(range * 0.005).range(-range..=range)).changed();
+                }
+            });
+            if o.kind.uses_dir() {
+                ui.label(if o.kind == ObjKind::Planar { "Plane normal" } else { "Direction" });
+                ui.horizontal(|ui| {
+                    for v in &mut o.dir {
+                        changed |= ui.add(egui::DragValue::new(v).speed(0.01).range(-1.0..=1.0)).changed();
+                    }
+                });
+            }
+            if o.kind.is_force() && o.kind != ObjKind::Knockout {
+                changed |= ui.add(egui::Slider::new(&mut o.strength, -2.0..=2.0).text("Strength")).changed();
+            }
+            match o.kind {
+                ObjKind::Box | ObjKind::GeoBox => {
+                    ui.label("Half size");
                     ui.horizontal(|ui| {
-                        for v in &mut o.dir {
-                            changed |= ui.add(egui::DragValue::new(v).speed(0.01).range(-1.0..=1.0)).changed();
+                        for v in &mut o.size {
+                            changed |= ui.add(egui::DragValue::new(v).speed(range * 0.003).range(0.01..=range)).changed();
                         }
                     });
                 }
-                if o.kind.is_force() && o.kind != ObjKind::Knockout {
-                    changed |= ui.add(egui::Slider::new(&mut o.strength, -2.0..=2.0).text("Strength")).changed();
+                ObjKind::Mesh => {}
+                _ => {
+                    let label = match o.kind {
+                        ObjKind::Sphere | ObjKind::Capsule | ObjKind::GeoSphere | ObjKind::Knockout => "Radius",
+                        _ => "Reach",
+                    };
+                    changed |= ui.add(egui::Slider::new(&mut o.radius, 0.01..=height).text(label)).changed();
                 }
-                match o.kind {
-                    ObjKind::Box | ObjKind::GeoBox => {
-                        ui.label("Half size");
-                        ui.horizontal(|ui| {
-                            for v in &mut o.size {
-                                changed |= ui.add(egui::DragValue::new(v).speed(range * 0.003).range(0.01..=range)).changed();
-                            }
-                        });
-                    }
-                    ObjKind::Mesh => {}
-                    _ => {
-                        let label = match o.kind {
-                            ObjKind::Sphere | ObjKind::Capsule | ObjKind::GeoSphere | ObjKind::Knockout => "Radius",
-                            _ => "Reach",
-                        };
-                        changed |= ui.add(egui::Slider::new(&mut o.radius, 0.01..=height).text(label)).changed();
-                    }
-                }
-                if o.kind == ObjKind::Capsule {
-                    changed |= ui.add(egui::Slider::new(&mut o.length, 0.0..=height * 2.0).text("Length")).on_hover_text("Distance between the two round ends").changed();
-                }
-                if o.kind == ObjKind::Gnarl {
-                    changed |= ui.add(egui::Slider::new(&mut o.freq, 0.1..=5.0).text("Busyness")).on_hover_text("How quickly the wandering changes").changed();
-                }
-                if !matches!(o.kind, ObjKind::Direction | ObjKind::Return | ObjKind::SeasonLight | ObjKind::SeasonWind) && ui.button("⤢ Fit to selection").on_hover_text("Fit around the selected generator (or the whole tree)").clicked() {
-                    refit = Some(i);
-                    ui.close();
-                }
-                if ui.button("🗑 Delete").clicked() {
-                    remove = Some(i);
-                    ui.close();
-                }
-            });
+            }
+            if o.kind == ObjKind::Capsule {
+                changed |= ui.add(egui::Slider::new(&mut o.length, 0.0..=height * 2.0).text("Length")).on_hover_text("Distance between the two round ends").changed();
+            }
+            if o.kind == ObjKind::Gnarl {
+                changed |= ui.add(egui::Slider::new(&mut o.freq, 0.1..=5.0).text("Busyness")).on_hover_text("How quickly the wandering changes").changed();
+            }
         }
-        if let Some(i) = refit {
-            let before = self.doc.clone();
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if !matches!(kind, ObjKind::Direction | ObjKind::Return | ObjKind::SeasonLight | ObjKind::SeasonWind) && ui.button("⤢ Fit to selection").on_hover_text("Fit around the selected generator (or the whole tree)").clicked() {
+                fit = true;
+            }
+            if ui.button("🗑 Delete").clicked() {
+                del = true;
+            }
+        });
+        if fit {
             let mut o = self.doc.objects[i].clone();
             self.fit_object(&mut o);
             self.doc.objects[i] = o;
-            self.undo.push(before);
-            self.redo.clear();
             changed = true;
         }
-        if let Some(i) = remove {
-            let before = self.doc.clone();
+        if del {
             self.doc.objects.remove(i);
-            self.undo.push(before);
-            self.redo.clear();
-            changed = true;
+            self.selected_obj = None;
+            self.dirty = true;
+            self.track_undo(before);
+            return;
         }
         if changed {
             self.dirty = true;
+            if self.doc != before {
+                self.track_undo(before);
+            }
         }
     }
 
@@ -1439,11 +1610,102 @@ impl TreeCraft {
     /// Viewport input for Instance mode gizmos and Hand Draw tools. Returns true while it owns
     /// the drag (so the camera doesn't orbit).
     fn viewport_tools(&mut self, ui: &mut egui::Ui, resp: &egui::Response, rect: Rect) -> bool {
+        if self.selected_obj.is_some() {
+            return self.object_gizmo(ui, resp, rect);
+        }
         match self.edit_mode {
             1 => self.instance_gizmo(ui, resp, rect),
             2 => self.hand_draw(ui, resp, rect),
             _ => false,
         }
+    }
+
+    /// Move / rotate / scale gizmo for the selected scene object (force or collision), in world
+    /// axes. W move (writes pos), E rotate (writes dir), R scale (writes radius/size). Returns true
+    /// while dragging so the camera doesn't orbit.
+    fn object_gizmo(&mut self, ui: &mut egui::Ui, resp: &egui::Response, rect: Rect) -> bool {
+        use crate::math::{v3, V3};
+        let Some(oid) = self.selected_obj else { return false };
+        let Some(i) = self.doc.objects.iter().position(|o| o.id == oid) else { return false };
+        let base = {
+            let o = &self.doc.objects[i];
+            v3(o.pos[0], o.pos[1], o.pos[2])
+        };
+        let pr = render::Projector::new(&self.cam, rect);
+        let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("obj_gizmo"))).with_clip_rect(rect);
+        let scr = |q: V3| pr.project(q).map(|x| x.0);
+        let height = (self.mesh.max.y - self.mesh.min.y).max(1.0);
+        let arm = height * 0.18;
+        let axes = [(v3(1.0, 0.0, 0.0), Color32::from_rgb(235, 80, 80)), (v3(0.0, 1.0, 0.0), Color32::from_rgb(90, 210, 90)), (v3(0.0, 0.0, 1.0), Color32::from_rgb(90, 140, 250))];
+        let mode = self.obj_gizmo;
+        let mut handles: Vec<(Pos2, usize, Color32)> = vec![];
+        if let Some(o0) = scr(base) {
+            for (ai, (ax, col)) in axes.iter().enumerate() {
+                if let Some(e) = scr(base + *ax * arm) {
+                    match mode {
+                        'E' => {
+                            let (u, w) = (ax.perp(), ax.cross(ax.perp()).norm());
+                            let ring: Option<Vec<Pos2>> = (0..=48).map(|k| { let t = k as f32 / 48.0 * std::f32::consts::TAU; scr(base + (u * t.cos() + w * t.sin()) * (arm * 0.8)) }).collect();
+                            if let Some(ring) = ring {
+                                p.add(egui::Shape::line(ring, Stroke::new(2.0, *col)));
+                            }
+                        }
+                        'R' => {
+                            p.line_segment([o0, e], Stroke::new(2.0, *col));
+                            p.rect_filled(Rect::from_center_size(e, Vec2::splat(9.0)), CornerRadius::same(1), *col);
+                        }
+                        _ => p.arrow(o0, e - o0, Stroke::new(2.5, *col)),
+                    }
+                    handles.push((e, ai, *col));
+                }
+            }
+            if mode == 'R' {
+                handles.push((o0, 3, Color32::WHITE));
+            }
+        }
+        for (s, _, col) in &handles {
+            p.circle_filled(*s, 6.5, *col);
+            p.circle_stroke(*s, 6.5, Stroke::new(1.2, Color32::from_gray(20)));
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
+                if let Some(h) = handles.iter().find(|h| h.0.distance(o) < 12.0) {
+                    self.snapshot();
+                    self.obj_drag = Some((h.1, self.doc.objects[i].clone()));
+                }
+            }
+        }
+        let Some((h, _)) = self.obj_drag.clone() else { return false };
+        if !resp.dragged() {
+            self.obj_drag = None;
+            return false;
+        }
+        let d = resp.drag_delta();
+        let along_px = |ax: V3| -> f32 {
+            match (scr(base), scr(base + ax * arm)) {
+                (Some(a), Some(b)) if (b - a).length() > 1.0 => (d.dot((b - a).normalized()) / (b - a).length()) * arm,
+                _ => 0.0,
+            }
+        };
+        let axs = [v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)];
+        let o = &mut self.doc.objects[i];
+        match mode {
+            'E' => {
+                let dir = v3(o.dir[0], o.dir[1], o.dir[2]).rotate(axs[h.min(2)], (d.x + d.y) * 0.01).norm();
+                o.dir = [dir.x, dir.y, dir.z];
+            }
+            'R' => {
+                let k = (1.0 + (d.x - d.y) * 0.01).max(0.05);
+                o.radius = (o.radius * k).max(0.01);
+                o.size = [o.size[0] * k, o.size[1] * k, o.size[2] * k];
+            }
+            _ => {
+                let off = axs[h.min(2)] * along_px(axs[h.min(2)]);
+                o.pos = [o.pos[0] + off.x, o.pos[1] + off.y, o.pos[2] + off.z];
+            }
+        }
+        self.dirty = true;
+        true
     }
 
     /// Skin ▸ Type ▸ Spine only: those branches have no mesh, so their spines are drawn as
@@ -1479,7 +1741,7 @@ impl TreeCraft {
     /// Instance mode: Q property dots, W move arrows, E turn rings, R scale, all in the
     /// instance's own axes. Edits are added to the instance (its generator stays as it is).
     fn instance_gizmo(&mut self, ui: &mut egui::Ui, resp: &egui::Response, rect: Rect) -> bool {
-        let Some((gid, key, base, tip, along, side, across, len, r0)) = self.inst_frame() else { return false };
+        let Some((gid, key, base, _tip, along, side, across, len, r0)) = self.inst_frame() else { return false };
         let pr = render::Projector::new(&self.cam, rect);
         // Drawn over the tree (the viewport picture is painted after this runs).
         let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("viewport_tools"))).with_clip_rect(rect);
@@ -2023,6 +2285,7 @@ impl TreeCraft {
         painter.add(egui::Shape::mesh(m));
         if bg.clicked() {
             self.selected = None;
+            self.selected_obj = None;
         }
         if bg.dragged() && self.graph_drag.is_none() {
             self.graph_pan += bg.drag_delta();
@@ -2108,6 +2371,8 @@ impl TreeCraft {
                 Kind::Flake => (Color32::from_rgb(0xc8, 0xa0, 0x70), dark),
                 Kind::Zone => (Color32::from_rgb(0x78, 0x96, 0xc8), Color32::WHITE),
                 Kind::Photogrammetry => (Color32::from_rgb(0xaa, 0xaa, 0xaa), dark),
+                Kind::Bake => (Color32::from_rgb(0xc8, 0xaa, 0x60), dark),
+                Kind::Extend => (Color32::from_rgb(0x60, 0xaa, 0xc8), dark),
             };
             let fill = if *hidden { Color32::from_gray(125) } else { fill };
             if sel {
@@ -2148,12 +2413,23 @@ impl TreeCraft {
                 let align = if vertical { egui::Align2::RIGHT_CENTER } else { egui::Align2::CENTER_TOP };
                 painter.text(anchor, align, txt, egui::FontId::proportional(10.0), Color32::from_gray(35));
             }
+            // Tree node carries two quick menus: scene forces (🧲, left) and collisions (⛔, right).
+            if *kind == Kind::Tree {
+                for (dx, forces_icon, glyph, tip) in [(-(r + 20.0), true, "🧲", "Scene forces"), (r + 20.0, false, "⛔", "Collision objects")] {
+                    let ic = c + Vec2::new(dx, 0.0);
+                    painter.circle_filled(ic, 10.5, Color32::from_black_alpha(90));
+                    let irect = Rect::from_center_size(ic, Vec2::splat(21.0));
+                    let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(irect).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+                    cui.menu_button(glyph, |ui| self.object_dropdown(ui, forces_icon)).response.on_hover_text(tip);
+                }
+            }
             if resp.clicked() || resp.secondary_clicked() {
                 clicked = Some(*id);
             }
             if resp.drag_started() {
                 self.graph_drag = Some(*id);
                 self.selected = Some(*id);
+                self.selected_obj = None;
             }
             // Dragging moves the node; letting go on top of another node makes that its parent.
             if resp.dragged() {
@@ -2197,6 +2473,7 @@ impl TreeCraft {
         }
         if let Some(id) = clicked {
             self.selected = Some(id);
+            self.selected_obj = None;
         }
     }
 
@@ -2207,6 +2484,10 @@ impl TreeCraft {
                 s.props_open = false;
             }
             egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                if s.selected_obj.is_some() {
+                    s.obj_props(ui);
+                    return;
+                }
                 let sel = s.selected.and_then(|id| s.doc.get(id)).map(|g| (g.id, g.kind));
                 ui.horizontal(|ui| {
                     match sel {
@@ -2329,6 +2610,45 @@ impl TreeCraft {
         ui.label(RichText::new("Click a generator in the graph to edit it. Drag a generator onto another to move it there. Right-click any number to reset it.").size(12.5).weak());
     }
 
+    /// First-pass settings for the Bake / Extend photogrammetry helper nodes. The values
+    /// persist on the generator; the mesh/texture compute is a follow-up.
+    fn photogrammetry_props(ui: &mut egui::Ui, g: &mut Gen) {
+        egui::CollapsingHeader::new(RichText::new(if g.kind == Kind::Extend { "Extend" } else { "Bake" }).strong()).default_open(true).id_salt("photogram").show(ui, |ui| {
+            if g.kind == Kind::Extend {
+                ui.label(RichText::new("Bridge tube out of the scan mesh.").weak());
+                let mut mesh = g.f("Extend:Mesh blend");
+                if ui.add(egui::Slider::new(&mut mesh, 0.0..=1.0).text("Mesh blend")).on_hover_text("How smoothly the tube merges into the scan surface").changed() {
+                    g.set("Extend:Mesh blend", mesh);
+                }
+                let mut mat = g.f("Extend:Material blend");
+                if ui.add(egui::Slider::new(&mut mat, 0.0..=1.0).text("Material blend")).on_hover_text("Blend the extended material into the scan's material").changed() {
+                    g.set("Extend:Material blend", mat);
+                }
+                let mut pts = g.f("Extend:Points");
+                if ui.add(egui::Slider::new(&mut pts, 1.0..=8.0).integer().text("Attach points")).on_hover_text("Open ends on the scan the tube grows from").changed() {
+                    g.set("Extend:Points", pts.round());
+                }
+            } else {
+                ui.label(RichText::new("Bake textures from part of the scan to reuse elsewhere.").weak());
+                let mut res = g.f("Bake:Resolution");
+                ui.horizontal(|ui| {
+                    ui.label("Resolution");
+                    for r in [512.0, 1024.0, 2048.0] {
+                        if ui.selectable_label((res - r).abs() < 1.0, format!("{}", r as i32)).clicked() {
+                            res = r;
+                            g.set("Bake:Resolution", r);
+                        }
+                    }
+                });
+                let mut bleed = g.f("Bake:Edge bleed");
+                if ui.add(egui::Slider::new(&mut bleed, 0.0..=16.0).integer().text("Edge bleed")).on_hover_text("Pixels of padding around baked islands").changed() {
+                    g.set("Bake:Edge bleed", bleed.round());
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
+
     fn gen_props(&mut self, ui: &mut egui::Ui, id: u32) {
         let before = self.doc.clone();
         let materials: Vec<String> = self.doc.materials.iter().map(|m| m.name.clone()).collect();
@@ -2337,6 +2657,9 @@ impl TreeCraft {
         let disps: Vec<String> = self.doc.displacements.iter().map(|d| d.name.clone()).collect();
         let ctx = props::Ctx { accent: palette(self.theme).accent, materials: &materials, meshes: &meshes, sets: &sets, displacements: &disps };
         let g = self.doc.get_mut(id).unwrap();
+        if matches!(g.kind, Kind::Bake | Kind::Extend) {
+            Self::photogrammetry_props(ui, g);
+        }
         let mut name = g.texts.get("TreeCraft:Name").cloned();
         if g.kind == Kind::Tree && name.is_none() {
             g.texts.insert("TreeCraft:Name".into(), before.name.clone());
@@ -2347,6 +2670,25 @@ impl TreeCraft {
             if let Some(n) = g.texts.get("TreeCraft:Name").cloned().filter(|n| Some(n) != name.as_ref() || *n != before.name) {
                 self.doc.name = n;
             }
+        }
+        // Per-generator force slots: every scene force, on/off for this generator.
+        let scene_forces: Vec<(u32, String, bool)> = self.doc.objects.iter().filter(|o| o.kind.is_force()).map(|o| (o.id, o.name.clone(), o.on)).collect();
+        if !scene_forces.is_empty() {
+            egui::CollapsingHeader::new("🧲 Forces").default_open(false).show(ui, |ui| {
+                ui.label(RichText::new("Which scene forces bend this generator (add forces from the top Objects menu)").size(11.0).weak());
+                for (fid, fname, on_scene) in &scene_forces {
+                    let mut on = self.doc.get(id).unwrap().forces.contains(fid);
+                    let label = if *on_scene { fname.clone() } else { format!("{fname} (muted)") };
+                    if ui.checkbox(&mut on, label).changed() {
+                        let g = self.doc.get_mut(id).unwrap();
+                        if on {
+                            if !g.forces.contains(fid) { g.forces.push(*fid); }
+                        } else {
+                            g.forces.retain(|x| x != fid);
+                        }
+                    }
+                }
+            });
         }
         if changed || self.doc != before {
             self.track_undo(before);
@@ -2863,12 +3205,14 @@ impl TreeCraft {
         let mut close = false;
         // Open next to the clicked parameter, kept on screen.
         let screen = ctx.content_rect();
-        let pos = Pos2::new(ce.pos.x.clamp(screen.left() + 8.0, (screen.right() - 440.0).max(screen.left() + 8.0)), ce.pos.y.clamp(screen.top() + 8.0, (screen.bottom() - 300.0).max(screen.top() + 8.0)));
-        egui::Window::new("Curve editor").id(egui::Id::new("curve_editor")).title_bar(false).resizable(false).collapsible(false).fixed_pos(pos).default_width(420.0).show(ctx, |ui| {
+        let pos = Pos2::new(ce.pos.x.clamp(screen.left() + 8.0, (screen.right() - 580.0).max(screen.left() + 8.0)), ce.pos.y.clamp(screen.top() + 8.0, (screen.bottom() - 360.0).max(screen.top() + 8.0)));
+        let size = self.curve_size;
+        let resp = egui::Window::new("Curve editor").id(egui::Id::new("curve_editor")).title_bar(false).resizable(true).collapsible(false).fixed_pos(pos).default_size(size).min_width(360.0).min_height(260.0).show(ctx, |ui| {
             let (ch, cl) = curve::editor(ui, &mut c, &mut ce.st, col, value, &default);
             changed = ch;
             close = cl;
         });
+        let new_size = resp.map(|r| { let s = r.response.rect.size(); [s.x, s.y] });
         let (gid, key, profile) = (ce.gen, ce.key.clone(), ce.profile);
         if changed {
             let before = self.doc.clone();
@@ -2876,6 +3220,15 @@ impl TreeCraft {
                 g.set_curve(&key, profile, c);
             }
             self.track_undo(before);
+        }
+        // Remember a resize; persist once the drag releases.
+        if let Some(ns) = new_size {
+            if (ns[0] - self.curve_size[0]).abs() > 0.5 || (ns[1] - self.curve_size[1]).abs() > 0.5 {
+                self.curve_size = ns;
+                if ctx.input(|i| !i.pointer.any_down()) {
+                    self.save_prefs();
+                }
+            }
         }
         if close {
             self.curve_edit = None;
@@ -3096,6 +3449,18 @@ impl TreeCraft {
                 }
             });
             ui.label(RichText::new("Each generator's Wind > Weight scales how much it moves.").weak());
+            ui.separator();
+            let mut bones = self.doc.tree().b("TreeCraft:Wind:Bones");
+            if ui.checkbox(&mut bones, "Rig branches & trunk with bones").on_hover_text("On: export skeletal bones/joints to drive branch and trunk animation. Off: animate from mesh vertex attributes (vertex colors).").changed() {
+                self.set_tree_value("TreeCraft:Wind:Bones", bones as i32 as f32);
+            }
+            if bones {
+                let mut j = self.doc.tree().f("TreeCraft:Wind:Joints").max(1.0);
+                if ui.add(egui::Slider::new(&mut j, 1.0..=8.0).integer().text("Joints per branch")).changed() {
+                    self.set_tree_value("TreeCraft:Wind:Joints", j.round());
+                }
+                ui.label(RichText::new("Per-generator Physics ▸ Bones refines each node's chain.").weak());
+            }
         });
         self.wind_win = open;
 
@@ -3170,6 +3535,7 @@ fn node_texture(ctx: &egui::Context, kind: Kind) -> Option<egui::TextureId> {
         Kind::Flake => ("flake", include_bytes!("../assets/nodes/flake.png")),
         Kind::Decal => ("decal", include_bytes!("../assets/nodes/decal.png")),
         Kind::Photogrammetry => ("photogrammetry", include_bytes!("../assets/nodes/photogrammetry.png")),
+        Kind::Bake | Kind::Extend => ("photogrammetry", include_bytes!("../assets/nodes/photogrammetry.png")),
     };
     let id = egui::Id::new(("node_icon", name));
     if let Some(t) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
@@ -3309,6 +3675,16 @@ fn node_icon(p: &egui::Painter, c: Pos2, r: f32, kind: Kind, col: Color32) {
             p.add(egui::Shape::line(vec![c + Vec2::new(-d, -d), c + Vec2::new(d, -d), c + Vec2::new(d, d), c + Vec2::new(-d, d), c + Vec2::new(-d, -d)], s));
             p.circle_stroke(c, r * 0.22, Stroke::new(s.width * 0.8, col));
         }
+        Kind::Bake => {
+            let d = r * 0.5;
+            p.add(egui::Shape::line(vec![c + Vec2::new(-d, -d), c + Vec2::new(d, -d), c + Vec2::new(d, d), c + Vec2::new(-d, d), c + Vec2::new(-d, -d)], s));
+            p.line_segment([c + Vec2::new(-d, d * 0.2), c + Vec2::new(d, -d * 0.4)], s);
+        }
+        Kind::Extend => {
+            p.line_segment([c + Vec2::new(-r * 0.5, -r * 0.4), c + Vec2::new(r * 0.5, -r * 0.4)], s);
+            p.line_segment([c + Vec2::new(-r * 0.5, r * 0.4), c + Vec2::new(r * 0.5, r * 0.4)], s);
+            p.line_segment([c + Vec2::new(r * 0.5, -r * 0.4), c + Vec2::new(r * 0.5, r * 0.4)], s);
+        }
     }
 }
 
@@ -3422,17 +3798,24 @@ impl eframe::App for TreeCraft {
                 !typing && i.key_pressed(egui::Key::F2),
             ]
         });
-        if !typing && !in_dialog {
-            let (tab, q) = ctx.input_mut(|i| {
-                let tab = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
-                let q = [(egui::Key::Q, 'Q'), (egui::Key::W, 'W'), (egui::Key::E, 'E'), (egui::Key::R, 'R')].into_iter().find(|(k, _)| i.modifiers.is_none() && i.key_pressed(*k)).map(|x| x.1);
-                (tab, q)
-            });
+        // Tab cycles Generator -> Instance -> Hand Draw -> Generator. Guarded only by dialogs so it
+        // always returns to Generator, even when a panel widget holds focus in Instance/Paint mode.
+        if !in_dialog {
+            let tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
             if tab {
                 self.set_edit_mode((self.edit_mode + 1) % 3);
             }
-            if let Some(c) = q.filter(|_| self.edit_mode == 1) {
-                self.inst_gizmo = c;
+        }
+        if !typing && !in_dialog {
+            let q = ctx.input_mut(|i| {
+                [(egui::Key::Q, 'Q'), (egui::Key::W, 'W'), (egui::Key::E, 'E'), (egui::Key::R, 'R')].into_iter().find(|(k, _)| i.modifiers.is_none() && i.key_pressed(*k)).map(|x| x.1)
+            });
+            if let Some(c) = q {
+                if self.selected_obj.is_some() {
+                    self.obj_gizmo = if c == 'Q' { 'W' } else { c };
+                } else if self.edit_mode == 1 {
+                    self.inst_gizmo = c;
+                }
             }
         }
         if keys[0] {
@@ -3600,8 +3983,100 @@ fn seed_library(dir: &std::path::Path) {
     }
 }
 
+/// Prepare a document's imported resources for saving, per its External data setting:
+/// Embed stores image bytes in the file; Next to file copies them into a "<name>" folder beside the
+/// save and repoints; Imported folder keeps the original paths. Mutates a save-only copy.
+fn prepare_external_data(doc: &mut Doc, path: &std::path::Path) {
+    match doc.external_data {
+        ExtData::Embed => {
+            for m in &mut doc.materials {
+                for s in &mut m.maps {
+                    if s.bytes.is_none() {
+                        if let Some(f) = &s.file {
+                            if let Ok(b) = std::fs::read(f) {
+                                s.bytes = Some(b);
+                            }
+                        }
+                    }
+                }
+            }
+            for d in &mut doc.displacements {
+                if d.bytes.is_none() {
+                    if let Some(f) = &d.file {
+                        if let Ok(b) = std::fs::read(f) {
+                            d.bytes = Some(b);
+                        }
+                    }
+                }
+            }
+        }
+        ExtData::NextToFile => {
+            let dir = path.with_extension("");
+            let _ = std::fs::create_dir_all(&dir);
+            let copy = |file: &mut Option<String>| {
+                if let Some(f) = file.clone() {
+                    if let Some(name) = std::path::Path::new(&f).file_name() {
+                        let dst = dir.join(name);
+                        if std::fs::copy(&f, &dst).is_ok() {
+                            *file = Some(dst.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            };
+            for m in &mut doc.materials {
+                for s in &mut m.maps {
+                    s.bytes = None;
+                    copy(&mut s.file);
+                }
+            }
+            for d in &mut doc.displacements {
+                d.bytes = None;
+                copy(&mut d.file);
+            }
+        }
+        ExtData::ImportedFolder => {
+            for m in &mut doc.materials {
+                for s in &mut m.maps {
+                    s.bytes = None;
+                }
+            }
+            for d in &mut doc.displacements {
+                d.bytes = None;
+            }
+        }
+    }
+}
+
 fn read_tcraft(p: &std::path::Path) -> Result<Doc, String> {
     std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Doc>(&s).map_err(|e| e.to_string()))
+}
+
+/// Bring a loaded document up to date: give scene objects stable ids and keep the
+/// pre-per-node force behaviour (every force applied to any generator that allowed forces).
+fn migrate_doc(doc: &mut Doc) {
+    let objs = &doc.objects;
+    let need = objs.iter().enumerate().any(|(i, o)| o.id == 0 || objs[..i].iter().any(|p| p.id == o.id));
+    if !need {
+        return;
+    }
+    for (i, o) in doc.objects.iter_mut().enumerate() {
+        o.id = i as u32 + 1;
+    }
+    let all: Vec<u32> = doc.objects.iter().filter(|o| o.kind.is_force()).map(|o| o.id).collect();
+    for g in &mut doc.gens {
+        if g.forces.is_empty() && g.b("Forces:Allow forces") {
+            g.forces = all.clone();
+        }
+    }
+}
+
+/// Preset files bundled into the build (project Presets folder). Used as the default opening file.
+fn embedded_preset(name: &str) -> Option<Doc> {
+    let json = match name {
+        "Broadleaf" => include_str!("../../Presets/Broadleaf.tcraft"),
+        _ => return None,
+    };
+    serde_json::from_str::<Doc>(json).ok()
 }
 
 /// Show a folder in the system's file browser.

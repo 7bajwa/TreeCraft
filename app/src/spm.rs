@@ -3,7 +3,7 @@
 //! keys TreeCraft uses, <Links> joining them, and <Assets> with materials and cutout meshes.
 
 use crate::curve::Curve;
-use crate::model::{Anchor, Doc, Gen, Kind, Material, MeshAsset, MAP_NAMES};
+use crate::model::{Anchor, Doc, ExtData, Gen, Kind, Material, MeshAsset, MAP_NAMES};
 use crate::spec;
 use std::collections::HashMap;
 use std::io::Read;
@@ -96,7 +96,7 @@ fn average_color(png: &[u8]) -> Option<[u8; 3]> {
 pub fn parse(xml: &str, name: &str, base: Option<&Path>) -> Result<(Doc, usize), String> {
     let x = roxmltree::Document::parse(xml).map_err(|e| format!("not an .spm file: {e}"))?;
     let root = x.root_element();
-    let mut doc = Doc { name: name.to_string(), gens: vec![], next_id: 0, materials: vec![], meshes: vec![], objects: vec![], material_sets: vec![], displacements: vec![] };
+    let mut doc = Doc { name: name.to_string(), gens: vec![], next_id: 0, materials: vec![], meshes: vec![], objects: vec![], material_sets: vec![], displacements: vec![], external_data: ExtData::Embed };
 
     // Assets first so generators can point at them.
     let mut mat_ids: HashMap<i64, usize> = HashMap::new();
