@@ -66,6 +66,9 @@ pub enum Kind {
     Flake,
     Zone,
     Photogrammetry,
+    // Photogrammetry helpers (first-pass scaffolding; geometry/texture compute is a follow-up).
+    Bake,
+    Extend,
 }
 
 impl Kind {
@@ -82,13 +85,15 @@ impl Kind {
             Kind::Flake => "Flake",
             Kind::Zone => "Zone",
             Kind::Photogrammetry => "Photogrammetry",
+            Kind::Bake => "Bake",
+            Kind::Extend => "Extend",
         }
     }
     /// The base kind whose settings tabs and defaults this kind borrows (one of the first four).
     pub fn spec_base(self) -> Kind {
         match self {
             Kind::Decal | Kind::Flake => Kind::Leaf,
-            Kind::Knot | Kind::Cap | Kind::Cut | Kind::Zone | Kind::Photogrammetry => Kind::Branch,
+            Kind::Knot | Kind::Cap | Kind::Cut | Kind::Zone | Kind::Photogrammetry | Kind::Bake | Kind::Extend => Kind::Branch,
             k => k,
         }
     }
@@ -98,7 +103,7 @@ impl Kind {
     }
     /// Whether generators can be grown under this one.
     pub fn can_have_children(self) -> bool {
-        matches!(self, Kind::Tree | Kind::Branch | Kind::Zone)
+        matches!(self, Kind::Tree | Kind::Branch | Kind::Zone | Kind::Extend)
     }
 }
 
@@ -180,6 +185,29 @@ pub struct Gen {
     /// Branches: a displacement picture (Displacements tab) instead of the noise.
     #[serde(default)]
     pub disp_map: Option<usize>,
+    /// Extra displacement layers stacked on top of the main one. Each adds its own
+    /// map (or noise) and amount. Shown under the Displacement ▸ Map row with ➕/➖.
+    #[serde(default)]
+    pub disp_layers: Vec<DispLayer>,
+    /// Ids of scene forces (Doc.objects) that bend THIS generator. Off for everything
+    /// not listed. A force is turned on here for the generator selected when it is added.
+    #[serde(default)]
+    pub forces: Vec<u32>,
+}
+
+/// One extra displacement layer on a branch. `map` = index into `Doc.displacements`,
+/// None = procedural noise.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DispLayer {
+    #[serde(default)]
+    pub map: Option<usize>,
+    pub amount: f32,
+    pub u_scale: f32,
+    pub v_scale: f32,
+    pub seed: f32,
+}
+impl Default for DispLayer {
+    fn default() -> Self { DispLayer { map: None, amount: 0.3, u_scale: 1.0, v_scale: 1.0, seed: 1.0 } }
 }
 
 /// One season of the year: its share of the 0..1 year and how far leaves have turned in it
@@ -283,6 +311,8 @@ impl Gen {
             seasons: vec![],
             mat_set: None,
             disp_map: None,
+            disp_layers: vec![],
+            forces: vec![],
         };
         // Per-kind defaults from the blank Branch/Leaf/Frond templates. Decoration kinds
         // borrow their base kind's defaults (spec_base).
@@ -317,10 +347,22 @@ impl Gen {
             Kind::Flake => [140, 112, 82],
             Kind::Zone => [92, 112, 150],
             Kind::Photogrammetry => [120, 120, 120],
+            Kind::Bake => [150, 130, 95],
+            Kind::Extend => [95, 135, 150],
         };
         // A Zone is an invisible region that only holds children (skin type 3 = spine-only/hidden).
         if kind == Kind::Zone {
             g.set("Skin:Type", 3.0);
+        }
+        // First-pass defaults for the photogrammetry helper nodes.
+        if kind == Kind::Extend {
+            g.setv("Extend:Mesh blend", 0.5, 0.0);
+            g.setv("Extend:Material blend", 0.5, 0.0);
+            g.setv("Extend:Points", 1.0, 0.0);
+        }
+        if kind == Kind::Bake {
+            g.setv("Bake:Resolution", 1024.0, 0.0);
+            g.setv("Bake:Edge bleed", 4.0, 0.0);
         }
         g
     }
@@ -471,6 +513,9 @@ pub struct MapSlot {
     /// Image file for this slot (Color and Opacity are used by the preview).
     #[serde(default)]
     pub file: Option<String>,
+    /// Embedded image bytes (External data ▸ Embed). When present, used instead of `file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<Vec<u8>>,
     #[serde(default)]
     pub adj: MapAdjust,
     /// A generated picture (gradient or noise) instead of the file.
@@ -557,7 +602,7 @@ impl Material {
             two_sided: look != 0,
             // Leaves and fronds change colour with the season; bark doesn't.
             season: look != 0,
-            maps: defaults.iter().map(|&(v, c)| MapSlot { v, color: c, on: true, file: None, adj: MapAdjust::default(), gen: Default::default() }).collect(),
+            maps: defaults.iter().map(|&(v, c)| MapSlot { v, color: c, on: true, file: None, bytes: None, adj: MapAdjust::default(), gen: Default::default() }).collect(),
             variations: [tint(0.6), tint(1.3), tint(1.0)],
             var_amount: 0.0,
             back: None,
@@ -712,6 +757,20 @@ fn default_meshes() -> Vec<MeshAsset> {
     vec![MeshAsset::leaf_card()]
 }
 
+/// How imported meshes and textures travel with a saved .tcraft file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExtData {
+    /// Store mesh and texture bytes inside the .tcraft file (default).
+    Embed,
+    /// Copy resources into a "<filename>" folder beside the saved file.
+    NextToFile,
+    /// Leave resources at their imported paths.
+    ImportedFolder,
+}
+impl Default for ExtData {
+    fn default() -> Self { ExtData::Embed }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Doc {
     pub name: String,
@@ -728,6 +787,9 @@ pub struct Doc {
     pub material_sets: Vec<MaterialSet>,
     #[serde(default)]
     pub displacements: Vec<DispAsset>,
+    /// Where imported resources live when the file is saved. Remembered in the file.
+    #[serde(default)]
+    pub external_data: ExtData,
 }
 
 /// Materials used together: leaves pick one by weight, and by season.
@@ -770,6 +832,9 @@ impl MaterialSet {
 pub struct DispAsset {
     pub name: String,
     pub file: Option<String>,
+    /// Embedded image bytes (External data ▸ Embed). When present, used instead of `file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<Vec<u8>>,
     /// 0 grey, 1 red, 2 green, 3 blue, 4 alpha.
     pub channel: usize,
     pub smoothing: f32,
@@ -783,7 +848,7 @@ pub struct DispAsset {
 
 impl DispAsset {
     pub fn new(name: &str) -> DispAsset {
-        DispAsset { name: name.into(), file: None, channel: 0, smoothing: 0.0, brightness: 0.0, contrast: 0.0, normalize: true, gen: Default::default() }
+        DispAsset { name: name.into(), file: None, bytes: None, channel: 0, smoothing: 0.0, brightness: 0.0, contrast: 0.0, normalize: true, gen: Default::default() }
     }
 }
 
@@ -877,6 +942,9 @@ impl ObjKind {
 pub struct SceneObj {
     pub kind: ObjKind,
     pub name: String,
+    /// Stable id so each generator can list which forces apply to it. Assigned on creation.
+    #[serde(default)]
+    pub id: u32,
     pub on: bool,
     pub pos: [f32; 3],
     /// Push direction for Direction forces.
@@ -910,7 +978,7 @@ impl SceneObj {
             ObjKind::Planar | ObjKind::Capsule | ObjKind::Twist | ObjKind::SeasonLight => [0.0, 1.0, 0.0],
             _ => [1.0, 0.0, 0.0],
         };
-        SceneObj { kind, name: format!("{} {n}", kind.label()), on: true, pos, dir, strength: 0.5, radius: r, size: [r; 3], length: r * 2.0, freq: 1.0, planes: vec![], hull: vec![] }
+        SceneObj { kind, name: format!("{} {n}", kind.label()), id: 0, on: true, pos, dir, strength: 0.5, radius: r, size: [r; 3], length: r * 2.0, freq: 1.0, planes: vec![], hull: vec![] }
     }
     pub fn half(&self) -> [f32; 3] {
         if self.size == [0.0; 3] { [self.radius; 3] } else { self.size }
@@ -1074,7 +1142,7 @@ struct B {
 
 impl B {
     fn new(name: &str) -> B {
-        B { doc: Doc { name: name.into(), gens: vec![Gen::new(0, None, Kind::Tree, "Tree")], next_id: 1, materials: vec![], meshes: default_meshes(), objects: vec![], material_sets: vec![], displacements: vec![] } }
+        B { doc: Doc { name: name.into(), gens: vec![Gen::new(0, None, Kind::Tree, "Tree")], next_id: 1, materials: vec![], meshes: default_meshes(), objects: vec![], material_sets: vec![], displacements: vec![], external_data: ExtData::Embed } }
     }
     fn push(&mut self, parent: u32, kind: Kind, name: &str, vals: &[(&str, f32, f32)], f: impl FnOnce(&mut Gen)) -> u32 {
         let id = self.doc.next_id;

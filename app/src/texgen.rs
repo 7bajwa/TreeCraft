@@ -235,7 +235,7 @@ pub fn clear_disp_cache() {
 /// normalized as set. Read once per settings and kept.
 pub fn disp_heights(a: &crate::model::DispAsset) -> Option<std::sync::Arc<DispMap>> {
     use std::sync::Arc;
-    let key = serde_json::to_string(&(&a.file, a.channel, a.smoothing, a.brightness, a.contrast, a.normalize, &a.gen)).ok()?;
+    let key = serde_json::to_string(&(&a.file, &a.name, a.bytes.as_ref().map(|b| b.len()), a.channel, a.smoothing, a.brightness, a.contrast, a.normalize, &a.gen)).ok()?;
     let cache = disp_cache();
     if let Some(m) = cache.lock().ok()?.get(&key) {
         return m.clone();
@@ -248,6 +248,8 @@ pub fn disp_heights(a: &crate::model::DispAsset) -> Option<std::sync::Arc<DispMa
                 let g = (a.gen.value((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32).clamp(0.0, 1.0) * 255.0) as u8;
                 image::Rgba([g, g, g, 255])
             })
+        } else if let Some(b) = &a.bytes {
+            image::load_from_memory(b).ok()?.to_rgba8()
         } else {
             image::open(a.file.as_ref()?).ok()?.to_rgba8()
         };

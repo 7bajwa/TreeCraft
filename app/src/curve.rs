@@ -220,10 +220,10 @@ pub fn swatch(ui: &mut egui::Ui, c: &Curve, col: Color32, active: bool) -> egui:
 #[derive(Default)]
 pub struct EditState {
     pub selected: Option<usize>,
-    /// What the held mouse moves: 0 nothing, 1 the selected point, 2 its in handle, 3 its out handle.
+    /// What the held mouse moves: 0 nothing, 1 the selected point, 2 its in handle, 3 its out handle, 4 pan.
     pub grab: u8,
-    /// The point the right-click menu is for.
-    pub menu: Option<usize>,
+    /// Visible data-space rectangle [x0, y0, x1, y1]; fit to the curve on first open, then pan/zoom.
+    pub view: Option<[f32; 4]>,
 }
 
 /// The Curve Editor body. Returns (changed, close-requested).
@@ -236,11 +236,13 @@ pub fn editor(ui: &mut egui::Ui, c: &mut Curve, st: &mut EditState, col: Color32
     let mut changed = false;
     let mut close = false;
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         egui::ComboBox::from_id_salt("curve_preset").width(74.0).selected_text("Presets").show_ui(ui, |ui| {
             for p in PRESETS {
                 if ui.selectable_label(false, p).clicked() {
                     *c = preset(p);
                     st.selected = None;
+                    st.view = None;
                     changed = true;
                 }
             }
@@ -254,13 +256,7 @@ pub fn editor(ui: &mut egui::Ui, c: &mut Curve, st: &mut EditState, col: Color32
             let end = i == 0 || i + 1 == c.pts.len();
             changed |= ui.add_enabled(!end, egui::DragValue::new(&mut c.pts[i][0]).speed(0.005).range(0.0..=1.0).max_decimals(3)).changed();
             ui.label("Y");
-            changed |= ui.add(egui::DragValue::new(&mut c.pts[i][1]).speed(0.005).range(0.0..=4.0).max_decimals(3)).changed();
-            let k = c.knot(i);
-            let label = if k.smooth { "◯ Smooth" } else { "◇ Corner" };
-            if ui.small_button(label).on_hover_text("Switch this point between smooth and corner (Alt+click it)").clicked() {
-                c.set_smooth(i, !k.smooth);
-                changed = true;
-            }
+            changed |= ui.add(egui::DragValue::new(&mut c.pts[i][1]).speed(0.005).range(-100.0..=100.0).max_decimals(3)).changed();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("✕").on_hover_text("Close").clicked() {
@@ -269,27 +265,56 @@ pub fn editor(ui: &mut egui::Ui, c: &mut Curve, st: &mut EditState, col: Color32
             if ui.button("⟲").on_hover_text("Reset to default").clicked() {
                 *c = default.clone();
                 st.selected = None;
+                st.view = None;
                 changed = true;
             }
         });
     });
-    let top = c.pts.iter().map(|q| q[1]).fold(1.0f32, f32::max).max(1.0) * 1.1;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(260.0), 190.0), Sense::click_and_drag());
+    ui.label(egui::RichText::new("Click the curve to add · drag points/handles · drag empty to pan · scroll to zoom · right-click or Alt+click: smooth ⇄ corner · double-click or Del: delete").size(11.0).weak());
+    // The graph fills the rest of the window; nothing is drawn after it, so content height equals
+    // the window height and egui's own resize memory governs the size (no feedback loop).
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(360.0), ui.available_height().max(180.0)), Sense::click_and_drag());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, CornerRadius::same(4), Color32::from_gray(38));
     let area = rect.shrink(10.0);
-    let unit = Rect::from_min_max(Pos2::new(area.left(), area.bottom() - area.height() / top), area.max);
-    p.rect_filled(unit, CornerRadius::ZERO, Color32::from_gray(52));
-    for i in 1..4 {
-        let x = area.left() + area.width() * i as f32 / 4.0;
-        p.line_segment([Pos2::new(x, area.top()), Pos2::new(x, area.bottom())], Stroke::new(1.0, Color32::from_gray(60)));
+
+    // View in data space [x0, y0, x1, y1]; fit to the curve the first time, then pan/zoom freely.
+    if st.view.is_none() {
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for q in &c.pts {
+            lo = lo.min(q[1]);
+            hi = hi.max(q[1]);
+        }
+        let pad = (hi - lo) * 0.15 + 0.1;
+        st.view = Some([-0.05, lo - pad, 1.05, hi + pad]);
     }
-    let to = |q: [f32; 2]| Pos2::new(area.left() + q[0] * area.width(), area.bottom() - q[1] / top * area.height());
-    let raw = |s: Pos2| [(s.x - area.left()) / area.width(), (area.bottom() - s.y) / area.height() * top];
+    {
+        let v = st.view.as_mut().unwrap();
+        v[2] = v[2].max(v[0] + 0.02);
+        v[3] = v[3].max(v[1] + 0.02);
+    }
+    let vv = st.view.unwrap();
+    let (spanx, spany) = (vv[2] - vv[0], vv[3] - vv[1]);
+    let mut nv = vv; // the view for next frame (pan/zoom/edge-follow write here)
+    let to = |q: [f32; 2]| Pos2::new(area.left() + (q[0] - vv[0]) / spanx * area.width(), area.bottom() - (q[1] - vv[1]) / spany * area.height());
+    let raw = |s: Pos2| [vv[0] + (s.x - area.left()) / area.width() * spanx, vv[1] + (area.bottom() - s.y) / area.height() * spany];
     let from = |s: Pos2| {
         let q = raw(s);
-        [q[0].clamp(0.0, 1.0), q[1].clamp(0.0, 4.0)]
+        [q[0].clamp(0.0, 1.0), q[1].clamp(-100.0, 100.0)]
     };
+
+    // Background: the 0..1 × 0..1 band, x gridlines, and the y=0 / y=1 axes.
+    let band = Rect::from_min_max(to([0.0, 1.0]), to([1.0, 0.0]));
+    p.rect_filled(band, CornerRadius::ZERO, Color32::from_gray(52));
+    for i in 0..=4 {
+        let sx = to([i as f32 / 4.0, 0.0]).x;
+        p.line_segment([Pos2::new(sx, area.top()), Pos2::new(sx, area.bottom())], Stroke::new(1.0, Color32::from_gray(60)));
+    }
+    for (y, g) in [(0.0, 72), (1.0, 60)] {
+        let sy = to([0.0, y]).y;
+        p.line_segment([Pos2::new(area.left(), sy), Pos2::new(area.right(), sy)], Stroke::new(1.0, Color32::from_gray(g)));
+    }
+
     // Handle ends of the selected point on screen: (which, position).
     let handles = |c: &Curve, i: usize| -> Vec<(u8, Pos2)> {
         let k = c.knot(i);
@@ -304,9 +329,13 @@ pub fn editor(ui: &mut egui::Ui, c: &mut Curve, st: &mut EditState, col: Color32
         }
         v
     };
+    // Whether a screen point sits on the curve line (the curve is a function of x).
+    let on_curve = |c: &Curve, pos: Pos2| -> bool {
+        let cx = raw(pos)[0];
+        cx >= 0.0 && cx <= 1.0 && (pos.y - to([cx, c.eval(cx)]).y).abs() < 8.0
+    };
 
-    // Press: grab a handle, a point, or add a point (on press, not release, so one click is
-    // always enough and a slow frame can't turn it into a drag that misses).
+    // Press: grab a handle, grab a point, add a point when on the curve, else start a pan.
     let (pressed, alt, ptr, down) = ui.input(|i| (i.pointer.primary_pressed(), i.modifiers.alt, i.pointer.interact_pos(), i.pointer.primary_down()));
     if pressed && resp.hovered() {
         if let Some(pos) = ptr {
@@ -331,18 +360,50 @@ pub fn editor(ui: &mut egui::Ui, c: &mut Curve, st: &mut EditState, col: Color32
                 } else {
                     st.grab = 1;
                 }
-            } else {
+            } else if on_curve(c, pos) {
                 let i = c.add_point(from(pos));
                 st.selected = Some(i);
                 st.grab = 1;
                 changed = true;
+            } else {
+                st.grab = 4; // pan the view
             }
         }
     }
     if !down {
         st.grab = 0;
     }
-    if st.grab != 0 && down {
+    // A click on empty space (no point, not the curve) clears the selection.
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let on_pt = c.pts.iter().any(|q| to(*q).distance(pos) < 11.0);
+            if !on_pt && !on_curve(c, pos) {
+                st.selected = None;
+            }
+        }
+    }
+    // Pan while dragging empty space.
+    if st.grab == 4 && down {
+        let d = resp.drag_delta();
+        let (dx, dy) = (d.x / area.width() * spanx, d.y / area.height() * spany);
+        nv[0] -= dx;
+        nv[2] -= dx;
+        nv[1] += dy;
+        nv[3] += dy;
+    }
+    // Scroll to zoom around the cursor.
+    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+    if resp.hovered() && scroll.abs() > 0.01 {
+        if let Some(pos) = ptr {
+            let a = raw(pos);
+            let f = (1.0 - scroll * 0.0015).clamp(0.5, 1.8);
+            nv[0] = a[0] + (vv[0] - a[0]) * f;
+            nv[2] = a[0] + (vv[2] - a[0]) * f;
+            nv[1] = a[1] + (vv[1] - a[1]) * f;
+            nv[3] = a[1] + (vv[3] - a[1]) * f;
+        }
+    }
+    if st.grab != 0 && st.grab != 4 && down {
         if let (Some(i), Some(pos)) = (st.selected.filter(|&i| i < c.pts.len()), ptr) {
             let n = c.pts.len();
             if st.grab == 1 {
@@ -353,6 +414,33 @@ pub fn editor(ui: &mut egui::Ui, c: &mut Curve, st: &mut EditState, col: Color32
                 if nq != c.pts[i] {
                     c.pts[i] = nq;
                     changed = true;
+                }
+                // Push past an edge: follow the point by small steps so the view pans with it.
+                let s = to(c.pts[i]);
+                let (m, sx, sy) = (18.0, spanx * 0.012, spany * 0.012);
+                let mut moved = false;
+                if s.x > area.right() - m {
+                    nv[0] += sx;
+                    nv[2] += sx;
+                    moved = true;
+                }
+                if s.x < area.left() + m {
+                    nv[0] -= sx;
+                    nv[2] -= sx;
+                    moved = true;
+                }
+                if s.y < area.top() + m {
+                    nv[1] += sy;
+                    nv[3] += sy;
+                    moved = true;
+                }
+                if s.y > area.bottom() - m {
+                    nv[1] -= sy;
+                    nv[3] -= sy;
+                    moved = true;
+                }
+                if moved {
+                    ui.ctx().request_repaint();
                 }
             } else {
                 c.make_knots();
@@ -379,6 +467,7 @@ pub fn editor(ui: &mut egui::Ui, c: &mut Curve, st: &mut EditState, col: Color32
             }
         }
     }
+    *st.view.as_mut().unwrap() = nv;
 
     // Draw: curve, the selected point's handles, then points (circles smooth, diamonds corner).
     let line: Vec<Pos2> = (0..=120).map(|i| to([i as f32 / 120.0, c.eval(i as f32 / 120.0)])).collect();
@@ -428,7 +517,6 @@ pub fn editor(ui: &mut egui::Ui, c: &mut Curve, st: &mut EditState, col: Color32
             changed = true;
         }
     }
-    ui.label(egui::RichText::new("Click to add · drag points and handles · right-click or Alt+click: smooth ⇄ corner · double-click or Del: delete").size(11.0).weak());
     (changed, close)
 }
 

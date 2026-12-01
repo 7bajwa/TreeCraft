@@ -785,7 +785,10 @@ impl MapEdit {
 /// A map slot's picture before its adjustments: generated, or read from its file.
 pub fn slot_image(s: &MapSlot, size: u32) -> Option<image::RgbaImage> {
     match s.gen.source {
-        0 => image::open(s.file.as_ref()?).ok().map(|i| i.to_rgba8()),
+        0 => match &s.bytes {
+            Some(b) => image::load_from_memory(b).ok().map(|i| i.to_rgba8()),
+            None => image::open(s.file.as_ref()?).ok().map(|i| i.to_rgba8()),
+        },
         1 => None,
         _ => Some(s.gen.image(size)),
     }

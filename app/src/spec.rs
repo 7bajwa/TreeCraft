@@ -196,6 +196,13 @@ Offset = num 0 0 1 v ; Shift where the path starts
 Chance = num 0 0 1 v p=0,1;1,0.5 ; Chance a branch snaps off
 Spot = num 0.5 0 1 v ; Where along the branch it breaks
 Seed = num 15000 0 30000 v ; Change it to break different branches; the same seed breaks the same ones
+## Bifurcation @Spine:Bifurcation
+Chance = num 0 0 1 v ; Odds a branch splits into two arms (0 none, 1 every branch)
+Placement = num 0.5 0 1 v ; Where along the branch it splits (0 base, 0.5 middle, near 1 tip)
+Offset = num 0 0 1 v ; Randomise the split point up and down the branch
+Ratio = num 0.5 0 1 v ; Length balance of the two arms (0.5 even; 0 or 1 makes one long and one tiny)
+Angle = num 0.6 0 3 v ; How far apart the two arms spread
+Seed = num 15000 0 30000 v ; Change it to split different branches
 ## Shape Control
 Style = combo 0 None|Sphere|Enabled geometry forces x
 Position = num 0.75 0 2 v x
