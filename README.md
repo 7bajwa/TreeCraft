@@ -1,45 +1,47 @@
-# TreeCraft Modeler
+# TreeCraft
 
-A procedural tree modeler — build trees from a graph of generators
-(trunk, branches, leaves, fronds, decorations), shape them with spine/skin/displacement settings,
-and preview them in a built-in software renderer.
+**A procedural tree modeler — design trees node by node, in real time.**
 
-> Status: early / in active development. See [`FEEDBACK.md`](FEEDBACK.md) for the roadmap and changelog.
+TreeCraft is a standalone desktop tree modeler: a node graph drives generators (trunk, branches, leaves, fronds, roots), a CPU renderer shows the result as you edit, and the whole tree rebuilds live. Inspired by SpeedTree, built to be fast, approachable, and fully under your control.
 
-## Download (Windows)
+![TreeCraft](docs/assets/hero.jpg)
 
-Grab the latest `TreeCraft-vX.Y.Z-windows.zip` from the
-[Releases](https://github.com/7bajwa/TreeCraft/releases) page, unzip, and run `treecraft.exe`.
+- **Website & docs:** https://7bajwa.github.io/TreeCraft/
+- **Download (Windows):** [latest release](https://github.com/7bajwa/TreeCraft/releases/latest)
+
+---
 
 ## Features
 
-- Node graph of generators: Tree → Trunk / Branch / Leaf / Frond, plus decoration kinds
-  (Decal, Knot, Cap, Cut, Flake, Zone, Photogrammetry).
-- A rich set of generation modes (Interval, Absolute, Phyllotaxy, Bifurcation, Flood, …).
-- Properties panel with Blender-style fields, variance, and a curve editor.
-- Materials with texture-map slots, cutout/leaf-card editor, wind, season, LOD.
-- Export to OBJ (FBX / glB in progress).
-- 2K-ready UI, dark theme, Welcome screen, persistent preferences.
+- **Node-graph generators** — trunk, branches, leaves, fronds, roots, knots, caps, cuts, flakes, zones, and photogrammetry nodes, arranged in a live graph.
+- **Spine shaping** — length, radius, gravity, noise, path, twist, break, and **bifurcation** (branches fork into two arms).
+- **Distribution** — absolute, proportional, stepped, phyllotaxy, interval, flood, and parent placement; opposite pairs sit flat/coplanar.
+- **Skin** — polygons or SubD, radius tapering, displacement, and squash; or spine-only lines.
+- **Multiple displacement layers** per branch, each with its own map and settings.
+- **Forces & collisions** — direction, magnet, gnarl, twist, curl, planar, return, seasonal, and geometry forces; sphere/box/capsule/mesh colliders. Add, select, edit in the panel, move/rotate/scale with a gizmo, and pick per-generator which forces apply.
+- **Wind** — preview sway, plus bones/joints for export.
+- **Materials** — multi-map materials, material sets, leaf cutouts, and a seasonal cycle.
+- **Export** — Wavefront OBJ; **external data** embeds textures in the file (or keeps them beside it).
+
+## Screenshots
+
+| Broadleaf | Conifer | Palm |
+|---|---|---|
+| ![Broadleaf](docs/assets/hero.jpg) | ![Conifer](docs/assets/conifer.jpg) | ![Palm](docs/assets/palm.jpg) |
+
+## Download
+
+Grab the latest Windows build from the [releases page](https://github.com/7bajwa/TreeCraft/releases/latest). Unzip and run `treecraft.exe` — no installer.
 
 ## Build from source
 
-Requires a [Rust toolchain](https://rustup.rs/).
+TreeCraft is written in Rust ([eframe/egui](https://github.com/emilk/egui)).
 
-```bash
-cargo run --manifest-path app/Cargo.toml            # debug run
-cargo build --release --manifest-path app/Cargo.toml # release build
+```sh
+cargo build --release --manifest-path app/Cargo.toml
+# binary at app/target/release/treecraft.exe
 ```
 
-The release binary lands at `app/target/release/treecraft.exe`.
+## Documentation
 
-### Package a Windows release
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1
-```
-
-This builds in release mode and writes `releases/TreeCraft-v<version>-windows.zip`.
-
-## License
-
-All rights reserved (for now).
+Full documentation lives at **https://7bajwa.github.io/TreeCraft/docs.html** — the interface, every generator and panel, forces, wind, export, and keyboard shortcuts.

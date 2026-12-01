@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TreeCraft — Try in browser</title>
+<meta name="description" content="Try TreeCraft in your browser — the procedural tree modeler, running on the web. Works on tablets too.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3C10 3 7 8 9 13c-3 0-5 3-3 6 2 2 5 1 6-1v9h2v-7c2 2 6 2 7-1 3 0 5-3 3-6 2-5-2-10-8-10z' fill='%236cc04a'/%3E%3C/svg%3E">
+<style>
+  .stage { max-width: var(--max); margin: 0 auto; padding: 24px 16px; }
+  .canvas-wrap {
+    position: relative; background: #0f1013; border: 1px solid var(--line);
+    border-radius: var(--radius); overflow: hidden; aspect-ratio: 16/10; touch-action: none;
+  }
+  #the_canvas_id { width: 100%; height: 100%; display: block; }
+  .overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; text-align: center; gap: 16px; padding: 24px;
+  }
+  .spinner { width: 42px; height: 42px; border: 4px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .note { color: var(--muted); font-size: 14px; max-width: 560px; margin: 16px auto 0; text-align: center; }
+</style>
+</head>
+<body>
+<header class="nav">
+  <div class="nav-in">
+    <a class="brand" href="index.html">
+      <svg class="leaf" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3C10 3 7 8 9 13c-3 0-5 3-3 6 2 2 5 1 6-1v9h2v-7c2 2 6 2 7-1 3 0 5-3 3-6 2-5-2-10-8-10z" fill="#6cc04a"/></svg>
+      TreeCraft
+    </a>
+    <button class="nav-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+    <nav class="nav-links" id="menu">
+      <a href="index.html#features">Features</a>
+      <a href="docs.html">Docs</a>
+      <a href="try.html">Try in browser</a>
+      <a href="https://github.com/7bajwa/TreeCraft">GitHub</a>
+      <a class="cta" href="https://github.com/7bajwa/TreeCraft/releases/latest">Download</a>
+    </nav>
+  </div>
+</header>
+
+<div class="stage">
+  <h1 style="margin:8px 0 4px">TreeCraft on the web</h1>
+  <p class="muted" style="margin:0 0 18px">The full modeler, running in your browser — no install. Drag to orbit, scroll or pinch to zoom. Works on tablets.</p>
+  <div class="canvas-wrap">
+    <canvas id="the_canvas_id"></canvas>
+    <div class="overlay" id="loading">
+      <div class="spinner"></div>
+      <div>Loading TreeCraft…</div>
+    </div>
+    <div class="overlay" id="fallback" hidden>
+      <svg class="leaf" viewBox="0 0 32 32" style="width:48px;height:48px"><path d="M16 3C10 3 7 8 9 13c-3 0-5 3-3 6 2 2 5 1 6-1v9h2v-7c2 2 6 2 7-1 3 0 5-3 3-6 2-5-2-10-8-10z" fill="#6cc04a"/></svg>
+      <div style="font-size:19px;font-weight:700">The in-browser build is being prepared</div>
+      <p class="note">The web version is on its way. In the meantime, the full desktop build is ready to download and runs the same tree engine.</p>
+      <div class="btns">
+        <a class="btn btn-primary" href="https://github.com/7bajwa/TreeCraft/releases/latest">⬇ Download for Windows</a>
+        <a class="btn btn-ghost" href="docs.html">📖 Read the docs</a>
+      </div>
+    </div>
+  </div>
+  <p class="note">On a tablet, use one finger to orbit and two fingers to pan and zoom.</p>
+</div>
+
+<footer class="foot">
+  <div class="wrap">
+    <span>TreeCraft — a procedural tree modeler.</span>
+    <span><a href="index.html">Home</a> · <a href="docs.html">Docs</a> · <a href="https://github.com/7bajwa/TreeCraft/releases/latest">Releases</a></span>
+  </div>
+</footer>
+
+<script>
+  var t = document.querySelector('.nav-toggle'), m = document.getElementById('menu');
+  t.addEventListener('click', function () { var o = m.classList.toggle('open'); t.setAttribute('aria-expanded', o ? 'true' : 'false'); });
+  m.addEventListener('click', function (e) { if (e.target.tagName === 'A') m.classList.remove('open'); });
+</script>
+<script type="module">
+  // Loads the WebAssembly build when it is published to ./pkg/. Falls back to the download card.
+  var loading = document.getElementById('loading'), fallback = document.getElementById('fallback');
+  function showFallback() { loading.hidden = true; fallback.hidden = false; }
+  try {
+    var mod = await import('./pkg/treecraft.js').catch(function () { return null; });
+    if (!mod || !mod.default) { showFallback(); }
+    else {
+      await mod.default();
+      var start = mod.start || mod.main_web || mod.run;
+      if (start) { await start('the_canvas_id'); loading.hidden = true; }
+      else { showFallback(); }
+    }
+  } catch (e) { console.error(e); showFallback(); }
+</script>
+</body>
+</html>
