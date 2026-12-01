@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>TreeCraft — procedural tree modeler</title>
+<title>TreeCraft - procedural tree modeler</title>
 <meta name="description" content="TreeCraft is a professional procedural tree modeler: design trees node by node with a live renderer, forces, displacement, wind and OBJ export. Download for Windows or try it in your browser.">
-<meta property="og:title" content="TreeCraft — procedural tree modeler">
+<meta property="og:title" content="TreeCraft - procedural tree modeler">
 <meta property="og:description" content="Design production-ready trees node by node, in real time. Download or try in the browser.">
 <meta property="og:image" content="assets/hero.jpg">
 <link rel="stylesheet" href="style.css">
@@ -33,16 +33,22 @@
 <main>
   <section class="wrap hero">
     <p class="eyebrow">Procedural tree modeler</p>
-    <h1>Production-ready trees,<br>built in real time.</h1>
-    <p class="lead">TreeCraft turns a node graph into a finished tree — trunk, branches, leaves, forces, wind and materials — and rebuilds it live as you work. A fast, focused modeler inspired by SpeedTree, free and open.</p>
+    <h1>Production-ready trees, built in real time.</h1>
+    <p class="lead">Design a tree from a live node graph and watch it rebuild as you work. A fast, focused modeler inspired by SpeedTree, free and open.</p>
     <div class="btns">
-      <a class="btn btn-primary" href="https://github.com/fpc-art/TreeCraft/releases/latest">⬇ Get it now — Windows</a>
+      <a class="btn btn-primary" href="https://github.com/fpc-art/TreeCraft/releases/latest">⬇ Get it now, Windows</a>
       <a class="btn btn-ghost" href="try.html">▶ Try in browser</a>
       <a class="btn btn-ghost" href="docs.html">📖 Documentation</a>
     </div>
     <div class="window">
-      <div class="bar"><i></i><i></i><i></i><span>TreeCraft — Broadleaf</span></div>
-      <img src="assets/hero.jpg" alt="TreeCraft modeling a broadleaf tree with the node graph, properties and live viewport" width="1600" height="900">
+      <div class="bar"><i></i><i></i><i></i><span>TreeCraft</span></div>
+      <div class="slides" id="slides">
+        <img class="slide is-on" src="assets/hero.jpg" alt="Broadleaf tree in TreeCraft">
+        <img class="slide" src="assets/conifer.jpg" alt="Conifer tree in TreeCraft" loading="lazy">
+        <img class="slide" src="assets/palm.jpg" alt="Palm tree in TreeCraft" loading="lazy">
+        <img class="slide" src="assets/grass.jpg" alt="Grass in TreeCraft" loading="lazy">
+      </div>
+      <div class="dots" id="dots"></div>
     </div>
     <div class="chips">
       <span class="chip"><b>Real-time</b> node graph</span>
@@ -56,7 +62,7 @@
 
   <section class="wrap section" id="features">
     <h2 class="center">A complete modeling pipeline</h2>
-    <p class="sub">Every generator, every value, live — no bake step, no black boxes.</p>
+    <p class="sub">Every generator, every value, live - no bake step, no black boxes.</p>
 
     <div class="feature-row">
       <div class="feature-txt">
@@ -66,7 +72,7 @@
         <ul>
           <li>Absolute, proportional, stepped and phyllotaxy distribution</li>
           <li>Spine shaping: gravity, noise, path, twist, break</li>
-          <li>Bifurcation — a branch forks into two arms</li>
+          <li>Bifurcation - a branch forks into two arms</li>
         </ul>
       </div>
       <div class="feature-img"><img src="assets/conifer.jpg" alt="Conifer built from the node graph" loading="lazy"></div>
@@ -103,7 +109,7 @@
 
   <section class="wrap section" id="examples">
     <h2 class="center">Start from an example</h2>
-    <p class="sub">Open any template and make it yours. Soon you'll open these straight in the browser — no install.</p>
+    <p class="sub">Open any template and make it yours. Soon you'll open these straight in the browser - no install.</p>
     <div class="examples">
       <div class="example"><img src="assets/hero.jpg" alt="Broadleaf" loading="lazy"><div class="ex-b"><b>Broadleaf</b><a href="try.html">Open ▶</a></div></div>
       <div class="example"><img src="assets/conifer.jpg" alt="Conifer" loading="lazy"><div class="ex-b"><b>Conifer</b><a href="try.html">Open ▶</a></div></div>
@@ -116,7 +122,7 @@
   <section class="section band">
     <div class="wrap" style="text-align:center">
       <h2 class="center">Get TreeCraft</h2>
-      <p class="sub">Download the Windows build, or try the web version right in your browser — tablets included.</p>
+      <p class="sub">Download the Windows build, or try the web version right in your browser - tablets included.</p>
       <div class="btns">
         <a class="btn btn-primary" href="https://github.com/fpc-art/TreeCraft/releases/latest">⬇ Download for Windows</a>
         <a class="btn btn-ghost" href="try.html">▶ Try in browser</a>
@@ -127,7 +133,7 @@
 
 <footer class="foot">
   <div class="wrap">
-    <span>TreeCraft — a procedural tree modeler.</span>
+    <span>TreeCraft - a procedural tree modeler.</span>
     <span><a href="docs.html">Docs</a> · <a href="https://github.com/fpc-art/TreeCraft">GitHub</a> · <a href="https://github.com/fpc-art/TreeCraft/releases/latest">Releases</a></span>
   </div>
 </footer>
@@ -136,6 +142,28 @@
   var t = document.querySelector('.nav-toggle'), m = document.getElementById('menu');
   t.addEventListener('click', function () { var o = m.classList.toggle('open'); t.setAttribute('aria-expanded', o ? 'true' : 'false'); });
   m.addEventListener('click', function (e) { if (e.target.tagName === 'A') m.classList.remove('open'); });
+
+  // Hero slideshow (swap for a video or GIF later).
+  var slides = [].slice.call(document.querySelectorAll('#slides .slide'));
+  var dots = document.getElementById('dots'), cur = 0, timer;
+  if (slides.length > 1) {
+    slides.forEach(function (s, i) {
+      var d = document.createElement('button');
+      d.className = 'dot' + (i === 0 ? ' is-on' : '');
+      d.setAttribute('aria-label', 'Slide ' + (i + 1));
+      d.addEventListener('click', function () { go(i); reset(); });
+      dots.appendChild(d);
+    });
+    var dotEls = [].slice.call(dots.children);
+    var go = function (i) {
+      slides[cur].classList.remove('is-on'); dotEls[cur].classList.remove('is-on');
+      cur = i;
+      slides[cur].classList.add('is-on'); dotEls[cur].classList.add('is-on');
+    };
+    var next = function () { go((cur + 1) % slides.length); };
+    var reset = function () { clearInterval(timer); timer = setInterval(next, 4000); };
+    reset();
+  }
 </script>
 </body>
 </html>

@@ -296,7 +296,11 @@ impl TreeCraft {
             .or_else(|| read_tcraft(&library.join("startup").join(format!("{start}.tcraft"))).ok())
             .unwrap_or_else(|| model::template(start));
         migrate_doc(&mut doc);
-        let log = vec![format!("TreeCraft {VERSION}"), String::new(), format!("Library: {}", library.display()), format!("Started from {start}."), "Ready.".into()];
+        let mut log = vec![format!("TreeCraft {VERSION}"), String::new()];
+        #[cfg(not(target_arch = "wasm32"))]
+        log.push(format!("Library: {}", library.display()));
+        log.push(format!("Started from {start}."));
+        log.push("Ready.".into());
         let mut app = TreeCraft {
             saved: doc.clone(),
             doc,

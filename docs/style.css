@@ -193,3 +193,13 @@ p.sub { text-align: center; color: var(--muted); margin: 0 auto 36px; max-width:
   .examples { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 520px) { .examples { grid-template-columns: 1fr; } }
+
+/* Hero slideshow + single-line chips */
+.window .slides { position: relative; aspect-ratio: 16 / 9; background: #0f1013; }
+.window .slide { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .6s ease; }
+.window .slide.is-on { opacity: 1; }
+.window .dots { display: flex; gap: 8px; justify-content: center; padding: 12px; background: var(--bg2); }
+.dot { width: 9px; height: 9px; border-radius: 50%; border: 0; background: #3a3e47; cursor: pointer; padding: 0; min-width: 9px; }
+.dot.is-on { background: var(--accent); }
+.chips { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; padding-bottom: 6px; -webkit-overflow-scrolling: touch; }
+.chip { white-space: nowrap; flex: 0 0 auto; }
