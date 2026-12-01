@@ -7,7 +7,7 @@ TreeCraft is a standalone desktop tree modeler: a node graph drives generators (
 ![TreeCraft](docs/assets/hero.jpg)
 
 - **Website & docs:** https://fpc-art.github.io/TreeCraft/
-- **Download (Windows):** [latest release](https://github.com/fpc-art/TreeCraft/releases/latest)
+- **Download (Windows):** [latest release](https://github.com/fpc-art/TreeCraft/releases/latest/download/TreeCraft-windows.zip)
 
 ---
 
@@ -31,7 +31,7 @@ TreeCraft is a standalone desktop tree modeler: a node graph drives generators (
 
 ## Download
 
-Grab the latest Windows build from the [releases page](https://github.com/fpc-art/TreeCraft/releases/latest). Unzip and run `treecraft.exe` - no installer.
+Grab the latest Windows build from the [releases page](https://github.com/fpc-art/TreeCraft/releases/latest/download/TreeCraft-windows.zip). Unzip and run `treecraft.exe` - no installer.
 
 ## Build from source
 
