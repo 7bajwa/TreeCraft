@@ -6,8 +6,8 @@ TreeCraft is a standalone desktop tree modeler: a node graph drives generators (
 
 ![TreeCraft](docs/assets/hero.jpg)
 
-- **Website & docs:** https://7bajwa.github.io/TreeCraft/
-- **Download (Windows):** [latest release](https://github.com/7bajwa/TreeCraft/releases/latest)
+- **Website & docs:** https://fpc-art.github.io/TreeCraft/
+- **Download (Windows):** [latest release](https://github.com/fpc-art/TreeCraft/releases/latest)
 
 ---
 
@@ -31,7 +31,7 @@ TreeCraft is a standalone desktop tree modeler: a node graph drives generators (
 
 ## Download
 
-Grab the latest Windows build from the [releases page](https://github.com/7bajwa/TreeCraft/releases/latest). Unzip and run `treecraft.exe` — no installer.
+Grab the latest Windows build from the [releases page](https://github.com/fpc-art/TreeCraft/releases/latest). Unzip and run `treecraft.exe` — no installer.
 
 ## Build from source
 
@@ -44,4 +44,4 @@ cargo build --release --manifest-path app/Cargo.toml
 
 ## Documentation
 
-Full documentation lives at **https://7bajwa.github.io/TreeCraft/docs.html** — the interface, every generator and panel, forces, wind, export, and keyboard shortcuts.
+Full documentation lives at **https://fpc-art.github.io/TreeCraft/docs.html** — the interface, every generator and panel, forces, wind, export, and keyboard shortcuts.
