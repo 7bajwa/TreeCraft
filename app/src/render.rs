@@ -419,11 +419,12 @@ fn raster(painter: &egui::Painter, rect: Rect, mesh: &TreeMesh, sh: &Shading, sc
     let mut depth = vec![0f32; w * h]; // 1/z: bigger is nearer, 0 is empty
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
     let band = h.div_ceil(threads).max(1);
-    std::thread::scope(|s| {
-        for (k, (pc, dc)) in px.chunks_mut(band * w).zip(depth.chunks_mut(band * w)).enumerate() {
-            let sv = &sv;
-            let lin = &lin;
-            s.spawn(move || {
+    // One band is one unit of work. Native spreads bands over threads; wasm has no
+    // threads, so it runs the same closure inline band by band.
+    let worker = |k: usize, pc: &mut [Color32], dc: &mut [f32]| {
+        let sv = &sv;
+        let lin = &lin;
+        {
                 let (y0, y1) = (k * band, k * band + pc.len() / w);
                 for &ti in tris {
                     let t = mesh.tris[ti as usize];
@@ -500,9 +501,19 @@ fn raster(painter: &egui::Painter, rect: Rect, mesh: &TreeMesh, sh: &Shading, sc
                         }
                     }
                 }
-            });
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::scope(|s| {
+        let worker = &worker;
+        for (k, (pc, dc)) in px.chunks_mut(band * w).zip(depth.chunks_mut(band * w)).enumerate() {
+            s.spawn(move || worker(k, pc, dc));
         }
     });
+    #[cfg(target_arch = "wasm32")]
+    for (k, (pc, dc)) in px.chunks_mut(band * w).zip(depth.chunks_mut(band * w)).enumerate() {
+        worker(k, pc, dc);
+    }
     let img = egui::ColorImage::new([w, h], px);
     let id = egui::Id::new("tree_raster");
     let tex = match ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(id)) {

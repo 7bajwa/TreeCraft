@@ -3,14 +3,35 @@ name = "treecraft"
 version = "0.4.3"
 edition = "2021"
 
+[lib]
+name = "treecraft"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "treecraft"
+path = "src/main.rs"
+
 [dependencies]
 eframe = "0.37"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp"] }
 flate2 = "1"
 roxmltree = "0.21"
-rfd = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Monotonic clock that works natively and in the browser (std Instant panics on wasm).
+web-time = "1"
+
+# Native-only: the file dialogs have no browser build.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rfd = "0.17"
+
+# Web demo build (cargo build --lib --target wasm32-unknown-unknown).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Document", "Window", "HtmlCanvasElement"] }
+console_error_panic_hook = "0.1"
 
 # The 3D view is drawn on the CPU; keep debug builds fast enough to orbit smoothly.
 [profile.dev]
