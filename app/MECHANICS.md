@@ -219,3 +219,33 @@ Sources: the v10 manual (the reference program's public manual, all 250 pages re
 - Skin ▸ Type ▸ Spine only: no mesh; the view draws the spines as lines and the branches still carry children.
 - Variance distributions: Uniform, Gaussian, Favor high, Favor low, Extremes, Either end, Steps (formulas in mechanics.json).
 - Curves: per-point smooth/corner points with cubic Bezier handles (pen tool); a curve-wide Smooth curve is Catmull-Rom and keeps its exact shape when per-point editing starts.
+- Force amount per generator (round 19): each scene force a generator uses is scaled by its row in Forces (Amount, default 1, with variance and a profile curve along the branch).
+
+## Round 20 rules (TreeCraft's own)
+- Children start lined up and level: a fixed quarter-turn start instead of a random turn per parent (Classic, Steps, Phyllotaxy, Interval, Absolute, Proportional); each child's own frame starts from its parent's spine direction. Rotation and the Roll settings add turns.
+- Welding: Upper scale flares the side of the joint facing the parent's tip, Lower scale the side facing its base, blended around the ring.
+- Flares: round(3 x Noise scale + 2) separate lobes with their own angle, strength and height, each a Gaussian across the ring falling as (1 - u/h)^(2 + 2 Pinch), plus a small swelling of the base; extra rings and sides where flared; shaped skin gets normals from its surface.
+- Bifurcation: a fork arm starts on the parent's spine at 0.9-1 x the parent's radius there, so the two blend into one Y through welding.
+- Hand-drawn branches (and duplicated instances, which are drawn copies) take their instance's move, turn and scale.
+
+## Round 22 rules (TreeCraft's own)
+- UV Mapping works: U Absolute wraps around, U Offset turns, V Style (Absolute: Scale repeats per 10 units; Relative keep aspect: square repeats; Relative: Scale repeats over the branch), V Anchor, V Offset; Bend Tilt skews and Twist turns the picture along the branch.
+- Tiling: Areas repeats the uvs inside one of the material's UV areas (All: each branch takes one); Fit V tiling / U tiling / UV fixed.
+- Spread fans the nodes of a step (and of an Interval group) evenly apart along the parent.
+- Instance copies (Duplicate in Instance mode) grow from the same spot of the same parent with the same random numbers, so they follow the parent; their own edits move them.
+- A generator whose wire was deleted in the graph isn't grown until dropped onto a node again.
+- Shaped skin normals are smoothed over neighbouring rings and sides before blending.
+
+## Round 23 rules (TreeCraft's own)
+- Parent curves have a Level: the parent (where the node sits between First and Last), or an ancestor above it (where the parent's own chain sits on that ancestor), up to four levels.
+- Fronds: Source Card (default for new fronds; full width from end to end, shaped only by the Width curve), Mesh (the chosen cutout's outline), or From material (one of the material's cutout meshes per frond). Width segments: Absolute + 1 points across, 1 = a flat card. Older files with a mesh keep Source Mesh.
+
+## Round 24 rules (TreeCraft's own)
+- Clip (Generation ▸ Boundaries) is a spacing: an instance that starts closer than Clip (× size scalar) to one already kept of the same node is pruned; 0 is off. It replaces the earlier boundary-margin Clip.
+- Urchin mode: Count spikes spread over a ball (Fibonacci sphere) at First on the parent, Radius from the centre, Height stretching the pole along the parent; each spike points along the ball's normal.
+- Spine ▸ Orientation ▸ Fold: children on opposite sides of the parent tilt as mirror images about the parent's tangent (V positive, A negative).
+- The spine is shaped with as many points as the branch has length segments (Segments ▸ Length); Accuracy is gone.
+- Trunks' Start angle follows its green curve once one is drawn.
+- Fronds: Fold lifts both halves (V/A), Twist (was Curl) turns the card toward the tip, Roll turns it whole; length segments = Segments ▸ Length ▸ Absolute, or the stem's segments when 0.
+- Value fields: step arrows (1 for whole numbers, 0.1 / 0.01 otherwise); dragging goes past the bar unless the limit means something (0 minimum, a share's 1).
+- Urchin Start and End (round 25): spikes cover the ball from Start (0 bottom) to End (1 top); each spike's place between them (left Start, right End) is what its green curves read, and the Radius curve shapes the ball along it.

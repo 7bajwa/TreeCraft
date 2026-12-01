@@ -18,6 +18,14 @@ pub struct Curve {
     /// Per-point handles (pen tool), one per point; empty until a point is edited that way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub knots: Vec<Knot>,
+    /// Parent curves: which level they read. 0 is where the node sits on its parent; n is
+    /// where the ancestor n levels up sits on its own parent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub level: u8,
+}
+
+fn is_zero(x: &u8) -> bool {
+    *x == 0
 }
 
 /// One point's handles, as offsets from the point: `hin` toward the previous point, `hout`
@@ -32,10 +40,10 @@ pub struct Knot {
 impl Curve {
     pub fn flat(y: f32) -> Curve {
         // Smooth by default, so a point added later bends the curve rather than making a corner.
-        Curve { pts: vec![[0.0, y], [1.0, y]], smooth: true, knots: vec![] }
+        Curve { pts: vec![[0.0, y], [1.0, y]], smooth: true, knots: vec![], level: 0 }
     }
     pub fn from(pts: &[(f32, f32)]) -> Curve {
-        let mut c = Curve { pts: pts.iter().map(|&(x, y)| [x, y]).collect(), smooth: pts.len() > 2, knots: vec![] };
+        let mut c = Curve { pts: pts.iter().map(|&(x, y)| [x, y]).collect(), smooth: pts.len() > 2, knots: vec![], level: 0 };
         c.sort();
         c
     }
@@ -191,7 +199,7 @@ pub fn preset(name: &str) -> Curve {
         "S-curve" => Curve::from(&[(0.0, 0.0), (0.25, 0.1), (0.75, 0.9), (1.0, 1.0)]),
         "Bell" => Curve::from(&[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)]),
         "Valley" => Curve::from(&[(0.0, 1.0), (0.5, 0.2), (1.0, 1.0)]),
-        "Steps" => Curve { pts: vec![[0.0, 0.0], [0.33, 0.0], [0.34, 0.5], [0.66, 0.5], [0.67, 1.0], [1.0, 1.0]], smooth: false, knots: vec![] },
+        "Steps" => Curve { pts: vec![[0.0, 0.0], [0.33, 0.0], [0.34, 0.5], [0.66, 0.5], [0.67, 1.0], [1.0, 1.0]], smooth: false, knots: vec![], level: 0 },
         _ => Curve::flat(1.0),
     }
 }
@@ -232,31 +240,42 @@ pub struct EditState {
 /// to select and drag it, drag a selected point's handles to bend the curve, right-click or
 /// Alt+click a point to switch it between smooth and corner (Alt-dragging a handle breaks it into
 /// a corner), double-click or Delete removes a point.
-pub fn editor(ui: &mut egui::Ui, c: &mut Curve, st: &mut EditState, col: Color32, value: f32, default: &Curve) -> (bool, bool) {
+pub fn editor(ui: &mut egui::Ui, c: &mut Curve, st: &mut EditState, col: Color32, value: f32, default: &Curve, levels: &[String]) -> (bool, bool) {
     let mut changed = false;
     let mut close = false;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        egui::ComboBox::from_id_salt("curve_preset").width(74.0).selected_text("Presets").show_ui(ui, |ui| {
-            for p in PRESETS {
-                if ui.selectable_label(false, p).clicked() {
-                    *c = preset(p);
-                    st.selected = None;
-                    st.view = None;
-                    changed = true;
-                }
+        ui.spacing_mut().item_spacing.x = 6.0;
+        // Parent curves: which ancestor's spread the curve follows (the parent, its parent...),
+        // picked from a small hierarchy icon.
+        if !levels.is_empty() {
+            let lv = (c.level as usize).min(levels.len() - 1);
+            let resp = ui.add(egui::Button::new("").min_size(Vec2::new(30.0, 22.0))).on_hover_text(format!("Follows: {}", levels[lv]));
+            let r = resp.rect;
+            let pt = ui.painter();
+            let w = Color32::from_gray(225);
+            let (top, l, rr) = (r.center() + Vec2::new(0.0, -5.0), r.center() + Vec2::new(-6.0, 5.0), r.center() + Vec2::new(6.0, 5.0));
+            pt.line_segment([top, l], Stroke::new(1.3, w));
+            pt.line_segment([top, rr], Stroke::new(1.3, w));
+            for (q, rad) in [(top, 2.8), (l, 2.3), (rr, 2.3)] {
+                pt.circle_filled(q, rad, w);
             }
-        });
-        if ui.checkbox(&mut c.smooth, "Smooth").on_hover_text("Make every point smooth (on) or sharp (off); right-click a point to change only that one").changed() {
-            c.knots.clear();
-            changed = true;
+            egui::Popup::from_toggle_button_response(&resp).show(|ui| {
+                ui.label(egui::RichText::new("The curve follows").weak());
+                for (k, name) in levels.iter().enumerate() {
+                    if ui.selectable_label(k == lv, name).on_hover_text(if k == 0 { "Where each node sits between First and Last on its parent" } else { "Where the parent's line of ancestors sits on this one" }).clicked() {
+                        c.level = k as u8;
+                        changed = true;
+                    }
+                }
+            });
         }
         if let Some(i) = st.selected.filter(|&i| i < c.pts.len()) {
+            ui.spacing_mut().interact_size.x = 44.0;
             ui.label("X");
             let end = i == 0 || i + 1 == c.pts.len();
-            changed |= ui.add_enabled(!end, egui::DragValue::new(&mut c.pts[i][0]).speed(0.005).range(0.0..=1.0).max_decimals(3)).changed();
+            changed |= ui.add_enabled(!end, egui::DragValue::new(&mut c.pts[i][0]).speed(0.005).range(0.0..=1.0).max_decimals(2)).changed();
             ui.label("Y");
-            changed |= ui.add(egui::DragValue::new(&mut c.pts[i][1]).speed(0.005).range(-100.0..=100.0).max_decimals(3)).changed();
+            changed |= ui.add(egui::DragValue::new(&mut c.pts[i][1]).speed(0.005).range(-100.0..=100.0).max_decimals(2)).changed();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("✕").on_hover_text("Close").clicked() {
@@ -268,6 +287,32 @@ pub fn editor(ui: &mut egui::Ui, c: &mut Curve, st: &mut EditState, col: Color32
                 st.view = None;
                 changed = true;
             }
+            ui.menu_button("📈", |ui| {
+                for p in PRESETS {
+                    if ui.button(p).clicked() {
+                        let lv = c.level;
+                        *c = preset(p);
+                        c.level = lv;
+                        st.selected = None;
+                        st.view = None;
+                        changed = true;
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Curve presets");
+            // Smooth: a drawn S-curve icon in front of the box.
+            if ui.add(egui::Checkbox::without_text(&mut c.smooth)).on_hover_text("Smooth: every point smooth (on) or sharp (off); right-click a point to change only that one").changed() {
+                c.knots.clear();
+                changed = true;
+            }
+            let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 16.0), Sense::hover());
+            let pts: Vec<Pos2> = (0..=12).map(|k| {
+                let t = k as f32 / 12.0;
+                Pos2::new(r.left() + t * r.width(), r.center().y - (t * std::f32::consts::TAU).sin() * 5.0)
+            }).collect();
+            ui.painter().add(egui::Shape::line(pts, Stroke::new(1.6, Color32::from_gray(210))));
         });
     });
     ui.label(egui::RichText::new("Click the curve to add · drag points/handles · drag empty to pan · scroll to zoom · right-click or Alt+click: smooth ⇄ corner · double-click or Del: delete").size(11.0).weak());
@@ -407,40 +452,28 @@ pub fn editor(ui: &mut egui::Ui, c: &mut Curve, st: &mut EditState, col: Color32
         if let (Some(i), Some(pos)) = (st.selected.filter(|&i| i < c.pts.len()), ptr) {
             let n = c.pts.len();
             if st.grab == 1 {
-                let q = from(pos);
+                let d = resp.drag_delta();
+                let dq = [d.x / area.width() * spanx, -d.y / area.height() * spany];
                 let lo = if i == 0 { 0.0 } else { c.pts[i - 1][0] + 0.001 };
                 let hi = if i + 1 == n { 1.0 } else { c.pts[i + 1][0] - 0.001 };
-                let nq = [if i == 0 || i + 1 == n { c.pts[i][0] } else { q[0].clamp(lo, hi) }, q[1]];
+                let x = if i == 0 || i + 1 == n { c.pts[i][0] } else { (c.pts[i][0] + dq[0]).clamp(lo, hi) };
+                let nq = [x, (c.pts[i][1] + dq[1]).clamp(-100.0, 100.0)];
+                let moved_by = [nq[0] - c.pts[i][0], nq[1] - c.pts[i][1]];
                 if nq != c.pts[i] {
                     c.pts[i] = nq;
                     changed = true;
                 }
-                // Push past an edge: follow the point by small steps so the view pans with it.
-                let s = to(c.pts[i]);
-                let (m, sx, sy) = (18.0, spanx * 0.012, spany * 0.012);
-                let mut moved = false;
-                if s.x > area.right() - m {
-                    nv[0] += sx;
-                    nv[2] += sx;
-                    moved = true;
+                let _ = pos;
+                // Past an edge the view follows the point by exactly the distance it moved.
+                let sp = to(c.pts[i]);
+                let m = 18.0;
+                if (sp.x > area.right() - m && moved_by[0] > 0.0) || (sp.x < area.left() + m && moved_by[0] < 0.0) {
+                    nv[0] += moved_by[0];
+                    nv[2] += moved_by[0];
                 }
-                if s.x < area.left() + m {
-                    nv[0] -= sx;
-                    nv[2] -= sx;
-                    moved = true;
-                }
-                if s.y < area.top() + m {
-                    nv[1] += sy;
-                    nv[3] += sy;
-                    moved = true;
-                }
-                if s.y > area.bottom() - m {
-                    nv[1] -= sy;
-                    nv[3] -= sy;
-                    moved = true;
-                }
-                if moved {
-                    ui.ctx().request_repaint();
+                if (sp.y < area.top() + m && moved_by[1] > 0.0) || (sp.y > area.bottom() - m && moved_by[1] < 0.0) {
+                    nv[1] += moved_by[1];
+                    nv[3] += moved_by[1];
                 }
             } else {
                 c.make_knots();

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use web_time::Instant;
 
-pub const VERSION: &str = "0.4.3";
+pub const VERSION: &str = "0.4.4";
 
 /// Saved preferences (written to LOCALAPPDATA/TreeCraft/prefs.json).
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -33,6 +33,8 @@ struct Prefs {
     gizmo: bool,
     ortho: bool,
     start_on_launch: bool,
+    /// Viewport background: 0 sky, 1 grey, 2 dark.
+    backdrop: u8,
     /// A library folder chosen in Preferences (startup files and samples).
     library: Option<String>,
     recent: Vec<String>,
@@ -57,6 +59,7 @@ impl Default for Prefs {
             gizmo: true,
             ortho: false,
             start_on_launch: true,
+            backdrop: 0,
             library: None,
             recent: vec![],
             curve_size: [560.0, 340.0],
@@ -206,6 +209,10 @@ pub struct TreeCraft {
     wind_on: bool,
     wireframe: bool,
     show_leaves: bool,
+    /// Show ▸ Splines: every branch's spine as a line (off by default).
+    show_splines: bool,
+    /// View ▸ Render: 0 Material, 1 Solid, 2 AO, 3 Normal.
+    render_mode: u8,
     show_branches: bool,
     grid: bool,
     ground: bool,
@@ -230,6 +237,8 @@ pub struct TreeCraft {
     graph_stats: bool,
     graph_info: bool,
     graph_zoom: f32,
+    /// Starting width of the left column (`--left-width`, for screenshots).
+    left_w: f32,
     graph_pan: Vec2,
     graph_drag: Option<u32>,
     /// Instance mode: the picked branch instance.
@@ -255,6 +264,29 @@ pub struct TreeCraft {
     show_collision: bool,
     /// Where the person dragged each graph node, from its tidy-layout place (graph units).
     graph_offset: HashMap<u32, Vec2>,
+    /// Graph nodes whose subtree is collapsed (double-click a node to fold its children away).
+    collapsed: std::collections::HashSet<u32>,
+    /// Where each hidden descendant sat relative to the node folded over it (graph units), so
+    /// unfolding puts it back beside that node wherever it was moved meanwhile.
+    collapsed_rel: HashMap<u32, Vec2>,
+    /// UV viewer zoom and pan.
+    uv_zoom: f32,
+    uv_pan: Vec2,
+    /// Every selected generator (Shift-click and marquee add to it); `selected` is the one the
+    /// Properties panel edits, always one of these.
+    sel_set: std::collections::BTreeSet<u32>,
+    /// Every selected instance in Instance mode; `sel_inst` is the main one.
+    sel_insts: std::collections::BTreeSet<u64>,
+    /// Graph: where a marquee drag started, and the picked wire (the child it leads to).
+    graph_marquee: Option<Pos2>,
+    graph_wire: Option<u32>,
+    /// 3D view: where a Ctrl-drag marquee started.
+    view_marquee: Option<Pos2>,
+    /// Selected tab of the nothing-selected view and of a scene object's properties.
+    home_tab: usize,
+    obj_tab: usize,
+    /// A node unfolded last frame whose descendants still have to be put back.
+    graph_restore: Option<u32>,
     /// Output dock tab: 0 Output, 1 UV.
     out_tab: usize,
     editors: EditorState,
@@ -272,6 +304,8 @@ pub struct TreeCraft {
     about: bool,
     show_welcome: bool,
     start_on_launch: bool,
+    /// Viewport background: 0 sky, 1 grey, 2 dark (Preferences ▸ View).
+    backdrop: u8,
     prefs_was_open: bool,
     recent: Vec<PathBuf>,
     ui_scale: f32,
@@ -292,13 +326,13 @@ impl TreeCraft {
         apply_theme(&cc.egui_ctx, Theme::Blender);
         let library = prefs.library.as_ref().map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(default_library);
         seed_library(&library);
-        let mut doc = embedded_preset(start)
-            .or_else(|| read_tcraft(&library.join("startup").join(format!("{start}.tcraft"))).ok())
+        let mut doc = read_tcraft(&library.join("startup").join(format!("{start}.tcraft"))).ok()
+            .or_else(|| embedded_preset(start))
             .unwrap_or_else(|| model::template(start));
         migrate_doc(&mut doc);
         let mut log = vec![format!("TreeCraft {VERSION}"), String::new()];
         #[cfg(not(target_arch = "wasm32"))]
-        log.push(format!("Library: {}", library.display()));
+        log.push(format!("Library: {}", short_path(&library)));
         log.push(format!("Started from {start}."));
         log.push("Ready.".into());
         let mut app = TreeCraft {
@@ -317,6 +351,8 @@ impl TreeCraft {
             wind_on: false,
             wireframe: false,
             show_leaves: true,
+            show_splines: false,
+            render_mode: 0,
             show_branches: true,
             grid: true,
             ground: true,
@@ -340,6 +376,7 @@ impl TreeCraft {
             graph_stats: false,
             graph_info: false,
             graph_zoom: 1.0,
+            left_w: 420.0,
             graph_pan: Vec2::ZERO,
             graph_drag: None,
             sel_inst: None,
@@ -348,6 +385,18 @@ impl TreeCraft {
             selected_obj: None,
             obj_gizmo: 'W',
             obj_drag: None,
+            collapsed: std::collections::HashSet::new(),
+            collapsed_rel: HashMap::new(),
+            uv_zoom: 1.0,
+            uv_pan: Vec2::ZERO,
+            sel_set: Default::default(),
+            sel_insts: Default::default(),
+            graph_marquee: None,
+            graph_wire: None,
+            view_marquee: None,
+            home_tab: 0,
+            obj_tab: 0,
+            graph_restore: None,
             hand_tool: 3,
             stroke: vec![],
             hand_drag: None,
@@ -368,6 +417,7 @@ impl TreeCraft {
             about: false,
             show_welcome: false,
             start_on_launch: true,
+            backdrop: 0,
             prefs_was_open: false,
             recent: vec![],
             ui_scale: 1.0,
@@ -397,6 +447,7 @@ impl TreeCraft {
         app.gizmo = prefs.gizmo;
         app.cam.ortho = prefs.ortho;
         app.start_on_launch = prefs.start_on_launch;
+        app.backdrop = prefs.backdrop.min(2);
         app.curve_size = [prefs.curve_size[0].clamp(360.0, 1400.0), prefs.curve_size[1].clamp(260.0, 1000.0)];
         app.recent = prefs.recent.iter().map(PathBuf::from).collect();
         app.show_welcome = prefs.start_on_launch && app.shot.is_none();
@@ -421,6 +472,7 @@ impl TreeCraft {
             gizmo: self.gizmo,
             ortho: self.cam.ortho,
             start_on_launch: self.start_on_launch,
+            backdrop: self.backdrop,
             library: Some(self.library.display().to_string()),
             recent: self.recent.iter().map(|p| p.display().to_string()).collect(),
             curve_size: self.curve_size,
@@ -442,8 +494,34 @@ impl TreeCraft {
         if let Some(p) = val("--open") {
             self.open_path(PathBuf::from(p));
         }
+        // Screenshot helpers: add a scene object (by its label), pick a tab.
+        if let Some(l) = val("--add-object") {
+            if let Some(k) = ObjKind::FORCES.iter().chain(ObjKind::GEOMETRY.iter()).chain(ObjKind::COLLIDERS.iter()).find(|k| k.label() == l) {
+                self.add_object(*k);
+            }
+        }
+        if let Some(m) = val("--render").and_then(|t| t.parse::<u8>().ok()) {
+            self.render_mode = m.min(3);
+        }
+        if args.iter().any(|a| a == "--wire") {
+            self.wireframe = true;
+        }
+        if let Some(c) = val("--gizmo").and_then(|t| t.chars().next()) {
+            self.inst_gizmo = c;
+            self.obj_gizmo = c;
+        }
+        if let Some(b) = val("--backdrop").and_then(|t| t.parse::<u8>().ok()) {
+            self.backdrop = b.min(2);
+        }
+        if let Some(t) = val("--home-tab").and_then(|t| t.parse().ok()) {
+            self.home_tab = t;
+        }
+        if let Some(t) = val("--obj-tab").and_then(|t| t.parse().ok()) {
+            self.obj_tab = t;
+        }
         if let Some(n) = val("--select") {
             self.selected = self.doc.gens.iter().find(|g| g.name == n).map(|g| g.id);
+            self.selected_obj = None;
         }
         if let Some(k) = val("--add") {
             let kind = match k.as_str() {
@@ -460,7 +538,8 @@ impl TreeCraft {
                 "Frond" => Kind::Frond,
                 _ => Kind::Branch,
             };
-            self.add_child(kind, None);
+            // `--add Urchin` adds the Urchin preset (a branch generator in Urchin mode).
+            self.add_child(kind, (k == "Urchin").then_some("Urchin"));
         }
         if let Some(t) = val("--prop-tab") {
             if let Some(g) = self.selected.and_then(|id| self.doc.get(id)) {
@@ -501,6 +580,9 @@ impl TreeCraft {
             self.doc.displacements.push(d);
             self.editors.tab = 3;
         }
+        if let Some(w) = val("--left-width").and_then(|t| t.parse().ok()) {
+            self.left_w = w;
+        }
         if let Some(t) = val("--out-tab").and_then(|t| t.parse().ok()) {
             self.out_tab = t;
         }
@@ -516,7 +598,12 @@ impl TreeCraft {
         }
         if let Some(k) = val("--edit-curve") {
             if let Some(id) = self.selected {
-                self.curve_edit = Some(CurveEdit { gen: id, key: k, profile: true, st: curve::EditState::default(), pos: Pos2::new(420.0, 300.0) });
+                // `key|p` opens the parent curve.
+                let (key, profile) = match k.strip_suffix("|p") {
+                    Some(base) => (base.to_string(), false),
+                    None => (k, true),
+                };
+                self.curve_edit = Some(CurveEdit { gen: id, key, profile, st: curve::EditState::default(), pos: Pos2::new(420.0, 300.0) });
             }
         }
     }
@@ -729,26 +816,51 @@ impl TreeCraft {
             self.selected_obj = None;
             return;
         }
-        // Instance (Node) mode: Del removes the picked branch instance (it stops being generated).
-        if self.edit_mode == 1 {
-            if let Some((gid, key)) = self.sel_inst.and_then(|k| self.mesh.insts.get(&k).map(|i| (i.gen, k))) {
-                self.snapshot();
+        // A picked graph wire: the child stops growing from its parent.
+        if let Some(c) = self.graph_wire.take() {
+            self.detach(c);
+            return;
+        }
+        // Instance (Node) mode: Del removes every picked instance (generated ones stop being
+        // generated; copies and drawn ones are removed).
+        if self.edit_mode == 1 && !self.sel_insts.is_empty() {
+            self.snapshot();
+            let keys: Vec<u64> = self.sel_insts.iter().copied().collect();
+            for key in keys {
+                let Some(gid) = self.mesh.insts.get(&key).map(|i| i.gen) else { continue };
                 if let Some(g) = self.doc.get_mut(gid) {
-                    g.replaced.insert(key);
+                    if let Some(ci) = g.copies.iter().position(|c| c.1 == key) {
+                        g.copies.remove(ci);
+                    } else if let Some(di) = (0..g.drawn.len()).find(|&di| gen::drawn_key(gid, di) == key) {
+                        g.drawn.remove(di);
+                        // Later drawn branches move down one index: keep their own edits.
+                        for j in di..g.drawn.len() {
+                            if let Some(e) = g.inst.remove(&gen::drawn_key(gid, j + 1)) {
+                                g.inst.insert(gen::drawn_key(gid, j), e);
+                            }
+                        }
+                    } else {
+                        g.replaced.insert(key);
+                    }
                     g.inst.remove(&key);
                 }
-                self.sel_inst = None;
-                self.dirty = true;
-                return;
             }
+            self.sel_inst = None;
+            self.sel_insts.clear();
+            self.dirty = true;
+            return;
         }
-        if let Some(id) = self.selected {
-            if self.doc.get(id).is_some_and(|g| g.parent.is_some()) {
-                self.snapshot();
-                self.doc.remove(id);
-                self.selected = None;
-                self.dirty = true;
+        let ids: Vec<u32> = self.sel_set.iter().copied().filter(|&id| self.doc.get(id).is_some_and(|g| g.parent.is_some())).collect();
+        if !ids.is_empty() {
+            self.snapshot();
+            for id in ids {
+                if self.doc.get(id).is_some() {
+                    self.doc.remove(id);
+                }
             }
+            self.selected = None;
+            self.sel_set.clear();
+            self.dirty = true;
         }
     }
 
@@ -775,11 +887,39 @@ impl TreeCraft {
     }
 
     fn duplicate(&mut self) {
-        if let Some(id) = self.selected {
-            self.snapshot();
-            self.selected = self.doc.duplicate(id).or(Some(id));
-            self.dirty = true;
+        let mut ids: Vec<u32> = self.sel_set.iter().copied().filter(|&id| self.doc.get(id).is_some_and(|g| g.parent.is_some())).collect();
+        if ids.is_empty() {
+            return;
         }
+        self.snapshot();
+        // Parents before children, so a copied child can hang under its parent's copy.
+        let depth = |doc: &Doc, mut id: u32| {
+            let mut d = 0;
+            while let Some(p) = doc.get(id).and_then(|g| g.parent) {
+                d += 1;
+                id = p;
+            }
+            d
+        };
+        ids.sort_by_key(|&id| depth(&self.doc, id));
+        let mut copies: HashMap<u32, u32> = HashMap::new();
+        for id in &ids {
+            if let Some(nid) = self.doc.duplicate(*id) {
+                if let Some(np) = self.doc.get(*id).and_then(|g| g.parent).and_then(|p| copies.get(&p).copied()) {
+                    // Under its parent's copy it keeps its own name.
+                    let name = self.doc.get(*id).map(|o| o.name.clone()).unwrap_or_default();
+                    if let Some(g) = self.doc.get_mut(nid) {
+                        g.parent = Some(np);
+                        g.name = name;
+                    }
+                }
+                copies.insert(*id, nid);
+            }
+        }
+        self.sel_set = copies.values().copied().collect();
+        self.selected = ids.first().and_then(|id| copies.get(id)).copied().or(self.selected);
+        self.dirty = true;
+        self.say(format!("Duplicated {} generator(s).", copies.len()));
     }
 
     fn toggle_visibility(&mut self) {
@@ -835,6 +975,10 @@ impl TreeCraft {
                 ui.close();
             }
             ui.separator();
+            if ui.button("Urchin").on_hover_text("Spikes spread over a ball: Count, Radius and Height in Generation ▸ Urchin").clicked() {
+                self.add_child(Kind::Branch, Some("Urchin"));
+                ui.close();
+            }
             for t in ["Tubes", "Bifurcating", "Big", "Little", "Single", "Twigs"] {
                 if ui.button(t).clicked() {
                     self.add_child(Kind::Branch, Some(t));
@@ -1092,21 +1236,31 @@ impl TreeCraft {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             // The app's logo at the left of the menu bar.
-            let logo = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("app_logo")));
-            let logo = logo.unwrap_or_else(|| {
-                let (rgba, n) = crate::app_icon();
-                let small = image::imageops::resize(&image::RgbaImage::from_raw(n, n, rgba).unwrap_or_default(), 48, 48, image::imageops::FilterType::Lanczos3);
-                let t = ui.ctx().load_texture("app_logo", egui::ColorImage::from_rgba_unmultiplied([48, 48], small.as_raw()), egui::TextureOptions::LINEAR);
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("app_logo"), t.clone()));
-                t
-            });
-            ui.add(egui::Image::new((logo.id(), Vec2::splat(18.0)))).on_hover_text(format!("TreeCraft {VERSION}"));
             ui.menu_button("File", |ui| {
                 ui.menu_button("New", |ui| self.new_menu(ui));
                 if ui.add(egui::Button::new("Open...").shortcut_text("Ctrl+O")).clicked() {
                     ui.close();
                     self.open();
                 }
+                // The files opened or saved last, newest first.
+                let recent = self.recent.clone();
+                ui.add_enabled_ui(!recent.is_empty(), |ui| {
+                    ui.menu_button("Open recent", |ui| {
+                        for r in &recent {
+                            let name = r.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| r.display().to_string());
+                            if ui.button(format!("📄 {name}")).on_hover_text(r.display().to_string()).clicked() {
+                                ui.close();
+                                self.open_path(r.clone());
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Clear list").clicked() {
+                            self.recent.clear();
+                            self.save_prefs();
+                            ui.close();
+                        }
+                    });
+                });
                 let samples = self.library.join("samples");
                 ui.menu_button("Browse samples", |ui| {
                     self.samples_menu(ui, samples.clone(), 0);
@@ -1275,15 +1429,18 @@ impl TreeCraft {
             if s.dock_header(ui, "gendock", &["Generation"], &mut a) {
                 s.gen_open = false;
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add_space(4.0);
-                ui.menu_button("➕ Add", |ui| s.add_menu(ui));
-                ui.menu_button("✨ Actions", |ui| s.actions_menu(ui));
-                if ui.button("🎲 Randomize").on_hover_text("New random seeds for the selection (or the whole tree)").clicked() {
+                // Icons only when the panel is narrow, so it can shrink.
+                let narrow = ui.available_width() < 330.0;
+                let l = |icon: &str, t: &str| if narrow { icon.to_string() } else { format!("{icon} {t}") };
+                ui.menu_button(l("➕", "Add"), |ui| s.add_menu(ui)).response.on_hover_text("Add a generator under the selected one");
+                ui.menu_button(l("✨", "Actions"), |ui| s.actions_menu(ui)).response.on_hover_text("Copy, paste, duplicate, delete and more");
+                if ui.button(l("🎲", "Randomize")).on_hover_text("New random seeds for the selection (or the whole tree)").clicked() {
                     s.randomize(s.selected.is_some());
                 }
-                ui.menu_button("📦 Objects", |ui| s.scene_objects_menu(ui)).response.on_hover_text("Scene objects: add forces and collision objects");
+                ui.menu_button(l("📦", "Objects"), |ui| s.scene_objects_menu(ui)).response.on_hover_text("Scene objects: add forces and collision objects");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(4.0);
                     ui.menu_button("⚙", |ui| {
@@ -1310,7 +1467,8 @@ impl TreeCraft {
                     .on_hover_text("Graph view settings: zoom, layout, names and statistics");
                 });
             });
-            let h = (ui.available_height() - 30.0).max(60.0);
+            let reserve = if s.graph_info { 30.0 } else { 0.0 };
+            let h = (ui.available_height() - reserve).max(60.0);
             ui.allocate_ui(Vec2::new(ui.available_width(), h), |ui| s.graph(ui));
             if s.graph_info {
                 ui.horizontal(|ui| {
@@ -1386,6 +1544,25 @@ impl TreeCraft {
         self.selected_obj = Some(oid);
         self.selected = None;
         self.sel_inst = None;
+    }
+
+    /// The scene object whose drawn position is nearest the viewport click, within a few pixels.
+    /// Collisions only count when they are shown.
+    fn pick_object(&self, rect: Rect, p: Pos2) -> Option<u32> {
+        let pr = render::Projector::new(&self.cam, rect);
+        let mut best: Option<(u32, f32)> = None;
+        for o in &self.doc.objects {
+            if !o.kind.is_force() && !self.show_collision {
+                continue;
+            }
+            if let Some((s, _)) = pr.project(crate::math::v3(o.pos[0], o.pos[1], o.pos[2])) {
+                let d = s.distance(p);
+                if d < 16.0 && best.is_none_or(|b| d < b.1) {
+                    best = Some((o.id, d));
+                }
+            }
+        }
+        best.map(|b| b.0)
     }
 
     /// Add a force or collision object to the scene, select it, and (for forces) turn it on for the
@@ -1465,7 +1642,9 @@ impl TreeCraft {
         }
     }
 
-    /// Scene-object (force/collision) editor shown in the Properties panel when one is selected.
+    /// Scene-object (force/collision) editor shown in the Properties panel when one is selected:
+    /// laid out like a generator's, with vertical tabs (All, Transform, Force or Collision) and
+    /// slider rows.
     fn obj_props(&mut self, ui: &mut egui::Ui) {
         let Some(oid) = self.selected_obj else { return };
         let Some(i) = self.doc.objects.iter().position(|o| o.id == oid) else {
@@ -1475,87 +1654,69 @@ impl TreeCraft {
         let height = (self.mesh.max.y - self.mesh.min.y).max(1.0);
         let range = height * 2.0;
         let kind = self.doc.objects[i].kind;
+        let accent = palette(self.theme).accent;
         let before = self.doc.clone();
         let mut changed = false;
         let mut del = false;
         let mut fit = false;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{} {}", if kind.is_force() { "🧲" } else { "⛔" }, self.doc.objects[i].name)).size(15.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("✖").on_hover_text("Deselect").clicked() {
-                    self.selected_obj = None;
-                }
-            });
-        });
-        if self.selected_obj.is_none() {
-            return;
-        }
-        ui.label(RichText::new(kind.tip()).size(11.5).weak());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Gizmo").size(11.0).weak());
-            let mut g = self.obj_gizmo;
-            for (c, t) in [('W', "✥ Move"), ('E', "⟳ Rotate"), ('R', "⤢ Scale")] {
-                if ui.selectable_label(g == c, t).clicked() {
-                    g = c;
-                }
-            }
-            self.obj_gizmo = g;
-        });
-        ui.add_space(4.0);
-        {
-            let o = &mut self.doc.objects[i];
-            changed |= ui.checkbox(&mut o.on, "On").changed();
-            ui.label("Position");
-            ui.horizontal(|ui| {
-                for v in &mut o.pos {
-                    changed |= ui.add(egui::DragValue::new(v).speed(range * 0.005).range(-range..=range)).changed();
-                }
-            });
-            if o.kind.uses_dir() {
-                ui.label(if o.kind == ObjKind::Planar { "Plane normal" } else { "Direction" });
-                ui.horizontal(|ui| {
-                    for v in &mut o.dir {
-                        changed |= ui.add(egui::DragValue::new(v).speed(0.01).range(-1.0..=1.0)).changed();
+        let settings = if kind.is_force() { ("🧲", "Force") } else { ("🛡", "Collision") };
+        let tabs = [("☰", "All"), ("📐", "Transform"), settings];
+        let mut tab = self.obj_tab;
+        let mut giz = self.obj_gizmo;
+        let o = &mut self.doc.objects[i];
+        let mut filter = std::mem::take(&mut self.props.filter);
+        props::tabbed(ui, ("obj_tabs", oid), accent, &tabs, &mut tab, &mut filter, |ui, t, _| {
+            if t != 2 {
+                props::category(ui, egui::Id::new(("obj_tf", oid)), "Transform", |ui| {
+                    props::label_row(ui, "Gizmo", |ui| {
+                        for (c, tip) in [('W', "Move (W)"), ('E', "Rotate (E)"), ('R', "Scale (R)")] {
+                            if (c != 'E' || o.kind.uses_dir()) && props::gizmo_button(ui, c, giz == c, accent).on_hover_text(tip).clicked() {
+                                giz = c;
+                            }
+                        }
+                    });
+                    changed |= props::vec3_row(ui, egui::Id::new(("obj_pos", oid)), "Position", &mut o.pos, -range, range, 0.0, accent, false);
+                    if o.kind.uses_dir() {
+                        changed |= props::vec3_row(ui, egui::Id::new(("obj_dir", oid)), "Direction", &mut o.dir, -1.0, 1.0, 0.0, accent, false);
+                    }
+                    match o.kind {
+                        ObjKind::Box | ObjKind::GeoBox => changed |= props::vec3_row(ui, egui::Id::new(("obj_size", oid)), "Size", &mut o.size, 0.01, range, 1.0, accent, false),
+                        ObjKind::Mesh => props::label_row(ui, "Size", |ui| {
+                            ui.label(RichText::new("Fit only").size(11.0).weak());
+                        }),
+                        _ => changed |= props::num_row(ui, egui::Id::new(("obj_rad", oid)), "Radius", &mut o.radius, 0.01, height, height * 0.25, accent),
                     }
                 });
             }
-            if o.kind.is_force() && o.kind != ObjKind::Knockout {
-                changed |= ui.add(egui::Slider::new(&mut o.strength, -2.0..=2.0).text("Strength")).changed();
-            }
-            match o.kind {
-                ObjKind::Box | ObjKind::GeoBox => {
-                    ui.label("Half size");
-                    ui.horizontal(|ui| {
-                        for v in &mut o.size {
-                            changed |= ui.add(egui::DragValue::new(v).speed(range * 0.003).range(0.01..=range)).changed();
+            if t != 1 {
+                props::category(ui, egui::Id::new(("obj_set", oid)), settings.1, |ui| {
+                    props::label_row(ui, "Enabled", |ui| {
+                        changed |= ui.add(egui::Checkbox::without_text(&mut o.on)).on_hover_text("Turn this object on or off for the whole tree").changed();
+                    });
+                    if o.kind.is_force() && o.kind != ObjKind::Knockout {
+                        changed |= props::num_row(ui, egui::Id::new(("obj_str", oid)), "Strength", &mut o.strength, -2.0, 2.0, 1.0, accent);
+                    }
+                    if o.kind == ObjKind::Capsule {
+                        changed |= props::num_row(ui, egui::Id::new(("obj_len", oid)), "Length", &mut o.length, 0.0, height * 2.0, height * 0.5, accent);
+                    }
+                    if o.kind == ObjKind::Gnarl {
+                        changed |= props::num_row(ui, egui::Id::new(("obj_freq", oid)), "Busyness", &mut o.freq, 0.1, 5.0, 1.0, accent);
+                    }
+                    ui.add_space(4.0);
+                    props::label_row(ui, "", |ui| {
+                        if !matches!(o.kind, ObjKind::Direction | ObjKind::Return | ObjKind::SeasonLight | ObjKind::SeasonWind) && ui.button("⤢ Fit").on_hover_text("Fit around the selected generator (or the whole tree)").clicked() {
+                            fit = true;
+                        }
+                        if ui.button("🗑 Delete").on_hover_text("Remove this object from the scene").clicked() {
+                            del = true;
                         }
                     });
-                }
-                ObjKind::Mesh => {}
-                _ => {
-                    let label = match o.kind {
-                        ObjKind::Sphere | ObjKind::Capsule | ObjKind::GeoSphere | ObjKind::Knockout => "Radius",
-                        _ => "Reach",
-                    };
-                    changed |= ui.add(egui::Slider::new(&mut o.radius, 0.01..=height).text(label)).changed();
-                }
-            }
-            if o.kind == ObjKind::Capsule {
-                changed |= ui.add(egui::Slider::new(&mut o.length, 0.0..=height * 2.0).text("Length")).on_hover_text("Distance between the two round ends").changed();
-            }
-            if o.kind == ObjKind::Gnarl {
-                changed |= ui.add(egui::Slider::new(&mut o.freq, 0.1..=5.0).text("Busyness")).on_hover_text("How quickly the wandering changes").changed();
-            }
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if !matches!(kind, ObjKind::Direction | ObjKind::Return | ObjKind::SeasonLight | ObjKind::SeasonWind) && ui.button("⤢ Fit to selection").on_hover_text("Fit around the selected generator (or the whole tree)").clicked() {
-                fit = true;
-            }
-            if ui.button("🗑 Delete").clicked() {
-                del = true;
+                });
             }
         });
+        self.props.filter = filter;
+        self.obj_tab = tab;
+        self.obj_gizmo = giz;
         if fit {
             let mut o = self.doc.objects[i].clone();
             self.fit_object(&mut o);
@@ -1658,9 +1819,11 @@ impl TreeCraft {
         let scr = |q: V3| pr.project(q).map(|x| x.0);
         let height = (self.mesh.max.y - self.mesh.min.y).max(1.0);
         let arm = height * 0.18;
-        let axes = [(v3(1.0, 0.0, 0.0), Color32::from_rgb(235, 80, 80)), (v3(0.0, 1.0, 0.0), Color32::from_rgb(90, 210, 90)), (v3(0.0, 0.0, 1.0), Color32::from_rgb(90, 140, 250))];
+        // Match the viewport's axis gnomon: X red, up (world Y) blue = "Z", depth (world Z) green = "Y".
+        let axes = [(v3(1.0, 0.0, 0.0), Color32::from_rgb(220, 60, 60)), (v3(0.0, 1.0, 0.0), Color32::from_rgb(60, 110, 230)), (v3(0.0, 0.0, 1.0), Color32::from_rgb(70, 190, 90))];
         let mode = self.obj_gizmo;
         let mut handles: Vec<(Pos2, usize, Color32)> = vec![];
+        let mut lines: Vec<(usize, Vec<Pos2>, Color32)> = vec![];
         if let Some(o0) = scr(base) {
             for (ai, (ax, col)) in axes.iter().enumerate() {
                 if let Some(e) = scr(base + *ax * arm) {
@@ -1669,14 +1832,19 @@ impl TreeCraft {
                             let (u, w) = (ax.perp(), ax.cross(ax.perp()).norm());
                             let ring: Option<Vec<Pos2>> = (0..=48).map(|k| { let t = k as f32 / 48.0 * std::f32::consts::TAU; scr(base + (u * t.cos() + w * t.sin()) * (arm * 0.8)) }).collect();
                             if let Some(ring) = ring {
+                                lines.push((ai, ring.clone(), *col));
                                 p.add(egui::Shape::line(ring, Stroke::new(2.0, *col)));
                             }
                         }
                         'R' => {
+                            lines.push((ai, vec![o0, e], *col));
                             p.line_segment([o0, e], Stroke::new(2.0, *col));
                             p.rect_filled(Rect::from_center_size(e, Vec2::splat(9.0)), CornerRadius::same(1), *col);
                         }
-                        _ => p.arrow(o0, e - o0, Stroke::new(2.5, *col)),
+                        _ => {
+                            lines.push((ai, vec![o0, e], *col));
+                            p.arrow(o0, e - o0, Stroke::new(2.5, *col));
+                        }
                     }
                     handles.push((e, ai, *col));
                 }
@@ -1685,15 +1853,19 @@ impl TreeCraft {
                 handles.push((o0, 3, Color32::WHITE));
             }
         }
+        let hot = self.obj_drag.as_ref().map(|d| d.0).or_else(|| ui.input(|i| i.pointer.hover_pos()).and_then(|at| gizmo_line_hit(&lines, at)));
+        gizmo_bands(&p, &lines, hot);
         for (s, _, col) in &handles {
             p.circle_filled(*s, 6.5, *col);
             p.circle_stroke(*s, 6.5, Stroke::new(1.2, Color32::from_gray(20)));
         }
         if resp.drag_started_by(egui::PointerButton::Primary) {
             if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
-                if let Some(h) = handles.iter().find(|h| h.0.distance(o) < 12.0) {
+                // The dots first, then anywhere along an axis line or ring.
+                let pick = handles.iter().find(|h| h.0.distance(o) < 12.0).map(|h| h.1).or_else(|| gizmo_line_hit(&lines, o));
+                if let Some(h) = pick {
                     self.snapshot();
-                    self.obj_drag = Some((h.1, self.doc.objects[i].clone()));
+                    self.obj_drag = Some((h, self.doc.objects[i].clone()));
                 }
             }
         }
@@ -1730,10 +1902,79 @@ impl TreeCraft {
         true
     }
 
+    /// The 3D view's marquee: drawn while the mouse is held, then on release it picks the
+    /// generators (Generator mode) or instances (Instance mode) with geometry inside the box.
+    fn view_marquee_ui(&mut self, ui: &egui::Ui, rect: Rect, shift: bool) {
+        let Some(start) = self.view_marquee else { return };
+        let now = ui.input(|i| i.pointer.interact_pos()).unwrap_or(start);
+        let r = Rect::from_two_pos(start, now).intersect(rect);
+        let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("view_marquee"))).with_clip_rect(rect);
+        p.rect(r, CornerRadius::same(2), Color32::from_rgba_unmultiplied(120, 170, 255, 30), Stroke::new(1.0, Color32::from_rgb(150, 190, 255)), egui::StrokeKind::Inside);
+        if ui.input(|i| i.pointer.primary_down()) {
+            return;
+        }
+        self.view_marquee = None;
+        let pr = render::Projector::new(&self.cam, rect);
+        let inside = |q: V3| pr.project(q).is_some_and(|(s, _)| r.contains(s));
+        if self.edit_mode == 1 {
+            let keys: Vec<u64> = self.mesh.insts.iter().filter(|(_, i)| i.pts.iter().any(|&q| inside(q))).map(|(k, _)| *k).collect();
+            if shift {
+                for k in keys {
+                    self.toggle_inst(k);
+                }
+            } else {
+                self.sel_insts = keys.iter().copied().collect();
+                self.sel_inst = keys.first().copied();
+                self.selected = self.sel_inst.and_then(|k| self.mesh.insts.get(&k)).map(|i| i.gen).or(self.selected);
+            }
+            self.say(format!("{} instances picked.", self.sel_insts.len()));
+        } else {
+            // Every generator with some geometry in the box (sampled, so big trees stay quick).
+            let step = (self.mesh.v.len() / 60_000).max(1);
+            let mut gens: Vec<u32> = vec![];
+            for v in self.mesh.v.iter().step_by(step) {
+                if !gens.contains(&v.gen) && inside(v.p) {
+                    gens.push(v.gen);
+                }
+            }
+            if shift {
+                for id in gens {
+                    self.toggle_selected(id);
+                }
+            } else {
+                self.sel_set = gens.iter().copied().collect();
+                self.selected = gens.first().copied();
+                self.selected_obj = None;
+            }
+            self.say(format!("{} generators picked.", self.sel_set.len()));
+        }
+    }
+
+    /// View ▸ Render: how the tree is drawn, with wireframe lines on top as an option.
+    fn render_menu(&mut self, ui: &mut egui::Ui) {
+        for (k, name, tip) in [
+            (0u8, "Material", "Materials and their pictures"),
+            (1, "Solid", "Flat colours, lit, no pictures"),
+            (2, "AO", "White, with leaf cutouts and ambient occlusion"),
+            (3, "Normal", "The surface normals as colours"),
+        ] {
+            ui.radio_value(&mut self.render_mode, k, name).on_hover_text(tip);
+        }
+        ui.separator();
+        ui.checkbox(&mut self.wireframe, "Wireframe").on_hover_text("Black triangle edges over the shading");
+        ui.checkbox(&mut self.cam.ortho, "Orthographic");
+    }
+
     /// Skin ▸ Type ▸ Spine only: those branches have no mesh, so their spines are drawn as
     /// lines (brighter when their generator is selected).
     fn spine_lines(&self, ui: &egui::Ui, rect: Rect) {
-        let only: Vec<u32> = self.doc.gens.iter().filter(|g| !g.hidden && g.kind.render_as() == model::Kind::Branch && g.idx("Skin:Type") == 3).map(|g| g.id).collect();
+        let only: Vec<u32> = self
+            .doc
+            .gens
+            .iter()
+            .filter(|g| !g.hidden && g.kind.render_as() == model::Kind::Branch && (self.show_splines || (g.idx("Skin:Type") == 3 && self.sel_set.contains(&g.id))))
+            .map(|g| g.id)
+            .collect();
         if only.is_empty() {
             return;
         }
@@ -1772,6 +2013,7 @@ impl TreeCraft {
         let axes = [(side, Color32::from_rgb(235, 80, 80), "X"), (along, Color32::from_rgb(90, 210, 90), "Y"), (across, Color32::from_rgb(90, 140, 250), "Z")];
         // Handles: (screen position, id, label).
         let mut handles: Vec<(Pos2, usize, &str, Color32)> = vec![];
+        let mut lines: Vec<(usize, Vec<Pos2>, Color32)> = vec![];
         match self.inst_gizmo {
             'Q' => {
                 // A compact gizmo at the instance origin: thickness at the origin, length straight
@@ -1795,15 +2037,20 @@ impl TreeCraft {
                     for (i, (ax, col, name)) in axes.iter().enumerate() {
                         if let Some(e) = scr(base + *ax * arm) {
                             match self.inst_gizmo {
-                                'W' => p.arrow(o, e - o, Stroke::new(2.5, *col)),
+                                'W' => {
+                                    lines.push((i, vec![o, e], *col));
+                                    p.arrow(o, e - o, Stroke::new(2.5, *col));
+                                }
                                 'E' => {
                                     let (u, w) = (ax.perp(), ax.cross(ax.perp()).norm());
                                     let ring: Option<Vec<Pos2>> = (0..=48).map(|k| { let t = k as f32 / 48.0 * std::f32::consts::TAU; scr(base + (u * t.cos() + w * t.sin()) * (arm * 0.8)) }).collect();
                                     if let Some(ring) = ring {
+                                        lines.push((i, ring.clone(), *col));
                                         p.add(egui::Shape::line(ring, Stroke::new(2.0, *col)));
                                     }
                                 }
                                 _ => {
+                                    lines.push((i, vec![o, e], *col));
                                     p.line_segment([o, e], Stroke::new(2.0, *col));
                                     p.rect_filled(Rect::from_center_size(e, Vec2::splat(9.0)), CornerRadius::same(1), *col);
                                 }
@@ -1818,6 +2065,8 @@ impl TreeCraft {
             }
             _ => {}
         }
+        let hot = self.gizmo_drag.as_ref().map(|d| d.0).or_else(|| ui.input(|i| i.pointer.hover_pos()).and_then(|at| gizmo_line_hit(&lines, at)));
+        gizmo_bands(&p, &lines, hot);
         for (s, _, name, col) in &handles {
             p.circle_filled(*s, 6.5, *col);
             p.circle_stroke(*s, 6.5, Stroke::new(1.2, Color32::from_gray(20)));
@@ -1827,10 +2076,12 @@ impl TreeCraft {
         }
         if resp.drag_started_by(egui::PointerButton::Primary) {
             if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
-                if let Some(h) = handles.iter().find(|h| h.0.distance(o) < 12.0) {
+                // The dots first, then anywhere along an axis line or ring.
+                let pick = handles.iter().find(|h| h.0.distance(o) < 12.0).map(|h| h.1).or_else(|| gizmo_line_hit(&lines, o));
+                if let Some(h) = pick {
                     let before = self.doc.get(gid).and_then(|g| g.inst.get(&key)).cloned().unwrap_or_default();
                     self.snapshot();
-                    self.gizmo_drag = Some((h.1, before));
+                    self.gizmo_drag = Some((h, before));
                 }
             }
         }
@@ -1850,30 +2101,39 @@ impl TreeCraft {
         };
         let mode = self.inst_gizmo;
         let moved = [along_px(side), along_px(along), along_px(across)];
-        let Some(g) = self.doc.get_mut(gid) else { return true };
-        let e = g.inst.entry(key).or_default();
-        let mut bump = |k: &str, v: f32| *e.add.entry(k.to_string()).or_insert(0.0) += v;
-        match mode {
-            'Q' => match h {
-                0 => bump("Spine:Length:Absolute", moved[1] / size),
-                1 => bump("Skin:Radius:Absolute", moved[0] * 0.25 / size),
-                2 => bump("Spine:Orientation:Start angle", d.x * 0.002),
-                3 => bump("Spine:Shape:Gravity", d.y * 0.004),
-                _ => bump("Spine:Noise:Early:Amount", d.x * 0.003),
-            },
-            'W' => {
-                let ax = [side, along, across][h.min(2)];
-                let off = ax * moved[h.min(2)];
-                e.offset = [e.offset[0] + off.x, e.offset[1] + off.y, e.offset[2] + off.z];
+        // Every picked instance gets the same change (the main one first).
+        let mut targets: Vec<(u32, u64)> = vec![(gid, key)];
+        for k in self.sel_insts.iter().copied().filter(|k| *k != key) {
+            if let Some(i) = self.mesh.insts.get(&k) {
+                targets.push((i.gen, k));
             }
-            'E' => {
-                // Handle i turns about its axis: X → sideways (rot 1), Y → along (rot 0), Z → across (rot 2).
-                let slot = [1, 0, 2][h.min(2)];
-                e.rot[slot] += (d.x - d.y) * 0.01;
-            }
-            _ => {
-                let s = if e.scale > 0.0 { e.scale } else { 1.0 };
-                e.scale = (s * (-(d.y) * 0.006 + d.x * 0.006).exp()).clamp(0.05, 20.0);
+        }
+        for (tg, tk) in targets {
+            let Some(g) = self.doc.get_mut(tg) else { continue };
+            let e = g.inst.entry(tk).or_default();
+            let mut bump = |k: &str, v: f32| *e.add.entry(k.to_string()).or_insert(0.0) += v;
+            match mode {
+                'Q' => match h {
+                    0 => bump("Spine:Length:Absolute", moved[1] / size),
+                    1 => bump("Skin:Radius:Absolute", moved[0] * 0.25 / size),
+                    2 => bump("Spine:Orientation:Start angle", d.x * 0.002),
+                    3 => bump("Spine:Shape:Gravity", d.y * 0.004),
+                    _ => bump("Spine:Noise:Early:Amount", d.x * 0.003),
+                },
+                'W' => {
+                    let ax = [side, along, across][h.min(2)];
+                    let off = ax * moved[h.min(2)];
+                    e.offset = [e.offset[0] + off.x, e.offset[1] + off.y, e.offset[2] + off.z];
+                }
+                'E' => {
+                    // Handle i turns about its axis: X → sideways (rot 1), Y → along (rot 0), Z → across (rot 2).
+                    let slot = [1, 0, 2][h.min(2)];
+                    e.rot[slot] += (d.x - d.y) * 0.01;
+                }
+                _ => {
+                    let s = if e.scale > 0.0 { e.scale } else { 1.0 };
+                    e.scale = (s * (-(d.y) * 0.006 + d.x * 0.006).exp()).clamp(0.05, 20.0);
+                }
             }
         }
         self.dirty = true;
@@ -1984,7 +2244,7 @@ impl TreeCraft {
                         self.snapshot();
                         let raw = std::mem::take(&mut self.stroke);
                         // Start with about as many control points as a generated spine of this generator.
-                        let target = self.doc.get(gid).map(|g| (g.f("Segments:Accuracy").round() as usize).clamp(4, 80)).unwrap_or(10);
+                        let target = self.doc.get(gid).map(|g| ((g.f("Segments:Length:Absolute") + g.f("Segments:Length: + Relative") * 10.0).round() as usize).clamp(4, 80)).unwrap_or(10);
                         let pts = if raw.len() > target + 1 { resample(&raw, target) } else { raw };
                         if let Some(g) = self.doc.get_mut(gid) {
                             g.drawn.push(model::DrawnSpline { parent: pk, pts });
@@ -2160,6 +2420,146 @@ impl TreeCraft {
 
     /// Hand Draw conversion: the given generated branches become drawn splines and stop being
     /// generated.
+    /// Duplicate one picked branch instance: add a hand-drawn copy of its spline, shifted to the
+    /// side so it reads as a second branch. The original stays.
+    fn duplicate_instance(&mut self, key: u64) {
+        let Some(info) = self.mesh.insts.get(&key).cloned() else { return };
+        self.snapshot();
+        let off = (info.r0 * 3.0).max(0.05);
+        let gid = info.gen;
+        let Some(g) = self.doc.get_mut(gid) else { return };
+        let drawn = (0..g.drawn.len()).find(|&di| gen::drawn_key(gid, di) == key);
+        if drawn.is_some() {
+            // A hand-drawn branch is copied as another drawn one, beside it.
+            let pts: Vec<[f32; 3]> = info.pts.iter().map(|q| [q.x + off, q.y, q.z + off]).collect();
+            g.drawn.push(model::DrawnSpline { parent: info.parent, pts });
+            self.sel_inst = Some(gen::drawn_key(gid, g.drawn.len() - 1));
+        } else {
+            // A generated branch (or a copy) is copied on the same spot of the same parent, so it
+            // follows the parent; it starts with the original's own edits, moved aside.
+            let ck = (key ^ 0xc0b1_e5ed_0000_0000).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add((g.copies.len() as u64 + 1) << 8) | 1;
+            g.copies.push((key, ck));
+            let mut e = g.inst.get(&key).cloned().unwrap_or_default();
+            e.offset = [e.offset[0] + off, e.offset[1], e.offset[2] + off];
+            g.inst.insert(ck, e);
+            self.sel_inst = Some(ck);
+        }
+        self.sel_insts = self.sel_inst.into_iter().collect();
+        self.dirty = true;
+        self.say("Duplicated the instance; the copy is picked.");
+    }
+
+    /// The UV area names of the selected generator's material (the UV ▸ Tiling ▸ Area list).
+    fn area_names(&self) -> Vec<String> {
+        self.selected.and_then(|id| self.doc.get(id)).and_then(|g| g.material).and_then(|i| self.doc.materials.get(i)).map(|m| m.uv_areas.iter().map(|a| a.name.clone()).collect()).unwrap_or_default()
+    }
+
+    /// The other selected generators that share `id`'s settings (same kind of node).
+    fn peers(&self, id: u32) -> Vec<u32> {
+        let Some(kind) = self.doc.get(id).map(|g| g.kind.spec_base()) else { return vec![] };
+        self.sel_set.iter().copied().filter(|&p| p != id && self.doc.get(p).is_some_and(|g| g.kind.spec_base() == kind)).collect()
+    }
+
+    /// The settings whose values differ between `id` and its peers.
+    fn mixed_keys(&self, id: u32, peers: &[u32]) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let Some(g) = self.doc.get(id) else { return out };
+        for pid in peers {
+            let Some(p) = self.doc.get(*pid) else { continue };
+            for r in crate::spec::rows(g.kind) {
+                let differs = match r.kind {
+                    crate::spec::RowKind::Text => g.texts.get(&r.key) != p.texts.get(&r.key),
+                    crate::spec::RowKind::Mat => g.material != p.material,
+                    crate::spec::RowKind::Mesh => g.mesh != p.mesh,
+                    _ => g.pv(&r.key) != p.pv(&r.key),
+                };
+                if differs {
+                    out.insert(r.key.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Keep the selection sets in step: the main selection is always in its set, and picking
+    /// something outside the set picks it alone.
+    fn sync_selection(&mut self) {
+        match self.selected {
+            Some(p) if !self.sel_set.contains(&p) => {
+                self.sel_set.clear();
+                self.sel_set.insert(p);
+            }
+            None => self.sel_set.clear(),
+            _ => {}
+        }
+        self.sel_set.retain(|id| self.doc.get(*id).is_some());
+        match self.sel_inst {
+            Some(k) if !self.sel_insts.contains(&k) => {
+                self.sel_insts.clear();
+                self.sel_insts.insert(k);
+            }
+            None => self.sel_insts.clear(),
+            _ => {}
+        }
+    }
+
+    /// Shift-click / Shift-marquee: add a generator to the selection, or take it out again.
+    fn toggle_selected(&mut self, id: u32) {
+        if self.sel_set.remove(&id) {
+            if self.selected == Some(id) {
+                self.selected = self.sel_set.iter().next().copied();
+            }
+        } else {
+            self.sel_set.insert(id);
+            self.selected = Some(id);
+        }
+        self.selected_obj = None;
+    }
+
+    /// Instance mode: add an instance to the selection, or take it out again.
+    fn toggle_inst(&mut self, key: u64) {
+        if self.sel_insts.remove(&key) {
+            if self.sel_inst == Some(key) {
+                self.sel_inst = self.sel_insts.iter().next().copied();
+            }
+        } else {
+            self.sel_insts.insert(key);
+            self.sel_inst = Some(key);
+            self.selected = self.mesh.insts.get(&key).map(|i| i.gen).or(self.selected);
+        }
+    }
+
+    /// Ctrl+A: every generator, or in Instance mode every instance of the selected generators
+    /// (of all of them when none is selected).
+    fn select_all(&mut self) {
+        if self.edit_mode == 1 {
+            let gens = self.sel_set.clone();
+            self.sel_insts = self.mesh.insts.iter().filter(|(_, i)| gens.is_empty() || gens.contains(&i.gen)).map(|(k, _)| *k).collect();
+            self.sel_inst = self.sel_insts.iter().next().copied();
+            self.say(format!("Selected {} instances.", self.sel_insts.len()));
+        } else {
+            let root = self.doc.root();
+            self.sel_set = self.doc.gens.iter().map(|g| g.id).filter(|&id| id != root).collect();
+            self.selected = self.selected.filter(|id| self.sel_set.contains(id)).or(self.sel_set.iter().next().copied());
+            self.selected_obj = None;
+            self.say(format!("Selected {} generators.", self.sel_set.len()));
+        }
+    }
+
+    /// Delete the wire into a generator: it (and what grows on it) stops being grown until it is
+    /// dropped onto a node again.
+    fn detach(&mut self, id: u32) {
+        let before = self.doc.clone();
+        if let Some(g) = self.doc.get_mut(id).filter(|g| g.parent.is_some()) {
+            g.detached = true;
+            let n = g.name.clone();
+            self.undo.push(before);
+            self.redo.clear();
+            self.dirty = true;
+            self.say(format!("Disconnected {n}. Drag it onto a node to connect it again."));
+        }
+    }
+
     fn convert_to_drawn(&mut self, keys: Vec<u64>) {
         if keys.is_empty() {
             return;
@@ -2203,61 +2603,22 @@ impl TreeCraft {
         let mut changed = false;
         let mut giz = self.inst_gizmo;
         let mut del_now = false;
-        // Transform as a dropdown on top: the name buttons both label each matrix row and pick
-        // the gizmo. Quick is the property-dots gizmo; Delete removes the instance.
-        egui::CollapsingHeader::new(RichText::new("Transform").strong()).default_open(true).id_salt("inst_transform").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.selectable_label(giz == 'Q', "⚙ Quick").on_hover_text("Quick-setting dots on the instance: length, thickness, start angle, gravity, noise").clicked() {
-                    giz = 'Q';
-                }
-                if ui.button("🗑 Delete").on_hover_text("Remove this branch instance (Del)").clicked() {
-                    del_now = true;
-                }
-            });
-            if let Some(g) = self.doc.get_mut(gid) {
-                let e = g.inst.entry(key).or_default();
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(giz == 'W', "✥ Move ").clicked() {
-                        giz = 'W';
-                    }
-                    for v in &mut e.offset {
-                        changed |= ui.add(egui::DragValue::new(v).speed(0.02)).changed();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(giz == 'E', "⟳ Rotate").clicked() {
-                        giz = 'E';
-                    }
-                    for v in &mut e.rot {
-                        let mut d = v.to_degrees();
-                        if ui.add(egui::DragValue::new(&mut d).speed(0.5).suffix("°")).changed() {
-                            *v = d.to_radians();
-                            changed = true;
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(giz == 'R', "⤢ Scale").clicked() {
-                        giz = 'R';
-                    }
-                    if e.scale == 0.0 {
-                        e.scale = 1.0;
-                    }
-                    changed |= ui.add(egui::DragValue::new(&mut e.scale).speed(0.01).range(0.05..=20.0)).changed();
-                });
-            }
-        });
-        self.inst_gizmo = giz;
-        if del_now {
-            self.delete_selected();
-            return;
+        let mut dup = false;
+        let mut tchanged = false;
+        // This instance's own move/turn/scale, edited in a Transform category inside the settings.
+        let mut edit = self.doc.get(gid).and_then(|g| g.inst.get(&key)).cloned().unwrap_or_default();
+        if edit.scale == 0.0 {
+            edit.scale = 1.0;
         }
         // Its own values: the generator's settings (not Generation) with this instance's additions.
         let materials: Vec<String> = self.doc.materials.iter().map(|m| m.name.clone()).collect();
         let meshes: Vec<String> = self.doc.meshes.iter().map(|m| m.name.clone()).collect();
         let sets: Vec<String> = self.doc.material_sets.iter().map(|s| s.name.clone()).collect();
         let disps: Vec<String> = self.doc.displacements.iter().map(|d| d.name.clone()).collect();
-        let ctx = props::Ctx { accent: palette(self.theme).accent, materials: &materials, meshes: &meshes, sets: &sets, displacements: &disps };
+        let accent = palette(self.theme).accent;
+        let area_names: Vec<String> = self.area_names();
+        let ctx = props::Ctx { areas: &area_names, accent, materials: &materials, meshes: &meshes, sets: &sets, displacements: &disps };
+        let reach = (self.mesh.max.y - self.mesh.min.y).max(1.0);
         if let Some(g) = self.doc.get(gid).cloned() {
             let add = g.inst.get(&key).map(|e| e.add.clone()).unwrap_or_default();
             let mut tmp = g.clone();
@@ -2267,8 +2628,30 @@ impl TreeCraft {
                 tmp.vals.insert(k.clone(), pv);
             }
             self.props.hide_gen = true;
-            let ch = props::show(ui, &mut tmp, &mut self.props, &ctx);
+            let ch = props::show(ui, &mut tmp, &mut self.props, &ctx, |ui| {
+                props::category(ui, egui::Id::new(("inst_tf", gid, key)), "Transform", |ui| {
+                    props::label_row(ui, "Gizmo", |ui| {
+                        for (c, tip) in [('Q', "Quick dots: length, thickness, start angle, gravity, noise (Q)"), ('W', "Move (W)"), ('E', "Rotate (E)"), ('R', "Scale (R)")] {
+                            if props::gizmo_button(ui, c, giz == c, accent).on_hover_text(tip).clicked() {
+                                giz = c;
+                            }
+                        }
+                    });
+                    tchanged |= props::vec3_row(ui, egui::Id::new(("inst_move", key)), "Move", &mut edit.offset, -reach, reach, 0.0, accent, false);
+                    tchanged |= props::vec3_row(ui, egui::Id::new(("inst_rot", key)), "Rotate", &mut edit.rot, -std::f32::consts::PI, std::f32::consts::PI, 0.0, accent, true);
+                    tchanged |= props::num_row(ui, egui::Id::new(("inst_scale", key)), "Scale", &mut edit.scale, 0.05, 4.0, 1.0, accent);
+                    props::label_row(ui, "", |ui| {
+                        if ui.button("⧉ Duplicate").on_hover_text("Copy this branch beside it (the copy is picked)").clicked() {
+                            dup = true;
+                        }
+                        if ui.button("🗑 Delete").on_hover_text("Remove this branch instance (Del)").clicked() {
+                            del_now = true;
+                        }
+                    });
+                });
+            }, |_, _, _| false);
             self.props.hide_gen = false;
+            self.props.add_disp = None; // adding a displacement is handled in Generator mode.
             if ch {
                 let mut add = BTreeMap::new();
                 for k in tmp.vals.keys() {
@@ -2282,6 +2665,24 @@ impl TreeCraft {
                 }
                 changed = true;
             }
+        }
+        if tchanged {
+            if let Some(g) = self.doc.get_mut(gid) {
+                let e = g.inst.entry(key).or_default();
+                e.offset = edit.offset;
+                e.rot = edit.rot;
+                e.scale = edit.scale;
+            }
+            changed = true;
+        }
+        self.inst_gizmo = giz;
+        if del_now {
+            self.delete_selected();
+            return;
+        }
+        if dup {
+            self.duplicate_instance(key);
+            return;
         }
         if let Some(g) = self.doc.get_mut(gid) {
             if g.inst.get(&key).is_some_and(|e| e.is_empty()) {
@@ -2305,11 +2706,13 @@ impl TreeCraft {
         m.add_triangle(0, 1, 2);
         m.add_triangle(0, 2, 3);
         painter.add(egui::Shape::mesh(m));
-        if bg.clicked() {
-            self.selected = None;
-            self.selected_obj = None;
+        let (shift, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt));
+        let bg_click = bg.clicked();
+        // Left-drag on empty space draws a marquee; right- or middle-drag pans.
+        if bg.drag_started_by(egui::PointerButton::Primary) && self.graph_drag.is_none() {
+            self.graph_marquee = ui.input(|i| i.pointer.press_origin());
         }
-        if bg.dragged() && self.graph_drag.is_none() {
+        if (bg.dragged_by(egui::PointerButton::Secondary) || bg.dragged_by(egui::PointerButton::Middle)) && self.graph_drag.is_none() {
             self.graph_pan += bg.drag_delta();
         }
         if bg.hovered() {
@@ -2321,13 +2724,13 @@ impl TreeCraft {
         // Right-click empty graph space to add a generator.
         bg.context_menu(|ui| self.add_menu(ui));
 
-        fn lay(doc: &Doc, id: u32, depth: usize, next: &mut f32, out: &mut Vec<(u32, usize, f32)>) -> f32 {
-            let kids: Vec<u32> = doc.children(id).map(|g| g.id).collect();
+        fn lay(doc: &Doc, id: u32, depth: usize, next: &mut f32, out: &mut Vec<(u32, usize, f32)>, collapsed: &std::collections::HashSet<u32>) -> f32 {
+            let kids: Vec<u32> = if collapsed.contains(&id) { vec![] } else { doc.children(id).map(|g| g.id).collect() };
             let x = if kids.is_empty() {
                 *next += 1.0;
                 *next - 1.0
             } else {
-                let xs: Vec<f32> = kids.iter().map(|&k| lay(doc, k, depth + 1, next, out)).collect();
+                let xs: Vec<f32> = kids.iter().map(|&k| lay(doc, k, depth + 1, next, out, collapsed)).collect();
                 (xs[0] + xs[xs.len() - 1]) * 0.5
             };
             out.push((id, depth, x));
@@ -2335,7 +2738,7 @@ impl TreeCraft {
         }
         let mut pos = vec![];
         let mut n = 0.0;
-        lay(&self.doc, self.doc.root(), 0, &mut n, &mut pos);
+        lay(&self.doc, self.doc.root(), 0, &mut n, &mut pos, &self.collapsed);
         let cols = n.max(1.0);
         let depth = pos.iter().map(|p| p.1).max().unwrap_or(0) as f32 + 1.0;
         let vertical = self.graph_vertical;
@@ -2352,15 +2755,32 @@ impl TreeCraft {
                 Pos2::new(origin.x - (depth - 1.0) * step_d * 0.5 + d as f32 * step_d, origin.y + off)
             }
         };
+        // Unfolded last frame: move its descendants back to where they sat beside it.
+        if let Some(r) = self.graph_restore.take() {
+            if let Some(&(_, rd, rx)) = pos.iter().find(|p| p.0 == r) {
+                let ps = center(rd, rx) + self.graph_offset.get(&r).copied().unwrap_or_default() * z;
+                for &(d, dd, dx) in &pos {
+                    if let Some(rel) = self.collapsed_rel.remove(&d) {
+                        self.graph_offset.insert(d, (ps + rel * z - center(dd, dx)) / z);
+                    }
+                }
+            }
+        }
         // Where each node sits: its place in the tidy layout plus wherever the person dragged it.
         let spots: HashMap<u32, Pos2> = pos.iter().map(|p| (p.0, center(p.1, p.2) + self.graph_offset.get(&p.0).copied().unwrap_or_default() * z)).collect();
         let at = |id: u32| spots.get(&id).copied();
-        for g in &self.doc.gens {
+        let mut wires: Vec<(u32, Vec<Pos2>)> = vec![];
+        for g in self.doc.gens.iter().filter(|g| !g.detached) {
             if let (Some(pp), Some(cc)) = (g.parent.and_then(at), at(g.id)) {
                 let d = cc - pp;
                 let (h1, h2) = if vertical { (Vec2::new(0.0, d.y * 0.45), Vec2::new(0.0, -d.y * 0.45)) } else { (Vec2::new(d.x * 0.45, 0.0), Vec2::new(-d.x * 0.45, 0.0)) };
                 let w = if g.parent == Some(self.doc.root()) { 3.8 } else { 3.0 };
                 let pts = [pp, pp + h1, cc + h2, cc];
+                let curve = egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::NONE);
+                wires.push((g.id, (0..=16).map(|k| curve.sample(k as f32 / 16.0)).collect()));
+                if self.graph_wire == Some(g.id) {
+                    painter.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::new(w + 5.0, Color32::from_rgb(255, 170, 40))));
+                }
                 let shadow = pts.map(|p| p + Vec2::new(0.0, 1.5));
                 painter.add(egui::epaint::CubicBezierShape::from_points_stroke(shadow, false, Color32::TRANSPARENT, Stroke::new(w + 2.0, Color32::from_black_alpha(50))));
                 painter.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::new(w, Color32::from_gray(58))));
@@ -2368,8 +2788,8 @@ impl TreeCraft {
             }
         }
         let roomy = step_d >= 36.0 && step_x >= 50.0;
-        let nodes: Vec<(u32, usize, f32, Kind, String, bool)> = pos.iter().filter_map(|&(id, d, x)| self.doc.get(id).map(|g| (id, d, x, g.kind, g.name.clone(), g.hidden))).collect();
-        let mut clicked = None;
+        let nodes: Vec<(u32, usize, f32, Kind, String, bool)> = pos.iter().filter_map(|&(id, d, x)| self.doc.get(id).map(|g| (id, d, x, g.kind, g.name.clone(), g.hidden || g.detached))).collect();
+        let mut clicked: Option<(u32, bool)> = None;
         let mut drop_target = None;
         let pointer = ui.input(|i| i.pointer.interact_pos());
         for (id, _, _, kind, name, hidden) in &nodes {
@@ -2379,7 +2799,7 @@ impl TreeCraft {
             }
             let r = if *kind == Kind::Tree { 15.0 * z.min(1.4) } else { (step_d.min(step_x) * 0.28).clamp(7.0, 14.0) };
             let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(r * 2.0 + 6.0)), ui.make_persistent_id(("node", id)), Sense::click_and_drag());
-            let sel = self.selected == Some(*id);
+            let sel = self.sel_set.contains(id);
             let dark = Color32::from_gray(25);
             let (fill, gcol) = match kind {
                 Kind::Tree => (Color32::from_rgb(0x2b, 0x5c, 0x9c), Color32::WHITE),
@@ -2414,39 +2834,62 @@ impl TreeCraft {
                     }
                 }
             }
-            if (self.graph_names == 1 && roomy) || sel || *kind == Kind::Tree {
+            if *kind != Kind::Tree && ((self.graph_names == 1 && roomy) || sel) {
                 let col = if sel { Color32::from_rgb(255, 240, 40) } else { Color32::WHITE };
-                let (anchor, align) = if *kind == Kind::Tree && vertical { (c + Vec2::new(r + 8.0, 0.0), egui::Align2::LEFT_CENTER) } else { (c - Vec2::new(0.0, r + 5.0), egui::Align2::CENTER_BOTTOM) };
-                let font = egui::FontId::proportional(if roomy { 13.0 } else { 11.5 });
+                let (anchor, align) = (c - Vec2::new(0.0, r + 5.0), egui::Align2::CENTER_BOTTOM);
+                // Small names: shrink when zoomed out, never grow past 9.5 pt when zoomed in.
+                let font = egui::FontId::proportional((9.5 * z).clamp(6.5, 9.5));
                 // Name on a soft dark pill so it reads on the light backdrop.
                 let galley = painter.layout_no_wrap(name.clone(), font, col);
                 let tr = align.anchor_size(anchor, galley.size());
-                painter.rect_filled(tr.expand2(Vec2::new(5.0, 1.5)), CornerRadius::same(7), Color32::from_black_alpha(110));
+                painter.rect_filled(tr.expand2(Vec2::new(4.0, 1.0)), CornerRadius::same(6), Color32::from_black_alpha(110));
                 painter.galley(tr.min, galley, col);
             }
             if self.graph_stats && *kind != Kind::Tree {
                 let n = self.mesh.per_gen.get(id).copied().unwrap_or(0);
-                painter.text(c + Vec2::new(0.0, r + 2.0), egui::Align2::CENTER_TOP, format!("{n}"), egui::FontId::proportional(10.5), Color32::from_gray(30));
+                painter.text(c + Vec2::new(0.0, r + 2.0), egui::Align2::CENTER_TOP, format!("{n}"), egui::FontId::proportional(9.5), Color32::from_gray(30));
             }
             if self.graph_info && *kind == Kind::Tree {
                 let forces = self.doc.objects.iter().filter(|o| o.kind.is_force()).count();
                 let txt = format!("Nodes: {}\nForces: {forces}\nCollision objects: {}\nProjectors: 0", self.doc.gens.len(), self.doc.objects.len() - forces);
                 let anchor = if vertical { c + Vec2::new(-r - 8.0, 0.0) } else { c + Vec2::new(0.0, r + 8.0) };
                 let align = if vertical { egui::Align2::RIGHT_CENTER } else { egui::Align2::CENTER_TOP };
-                painter.text(anchor, align, txt, egui::FontId::proportional(10.0), Color32::from_gray(35));
+                painter.text(anchor, align, txt, egui::FontId::proportional(9.5), Color32::from_gray(35));
             }
-            // Tree node carries two quick menus: scene forces (🧲, left) and collisions (⛔, right).
+            // Tree node carries two quick menus: scene forces (🧲, left) and collisions (🛡, right).
             if *kind == Kind::Tree {
-                for (dx, forces_icon, glyph, tip) in [(-(r + 20.0), true, "🧲", "Scene forces"), (r + 20.0, false, "⛔", "Collision objects")] {
+                for (dx, forces_icon, glyph, tip) in [(-(r + 34.0), true, "🧲", "Scene forces"), (r + 34.0, false, "🛡", "Collision objects")] {
                     let ic = c + Vec2::new(dx, 0.0);
-                    painter.circle_filled(ic, 10.5, Color32::from_black_alpha(90));
-                    let irect = Rect::from_center_size(ic, Vec2::splat(21.0));
+                    // As wide as the button, so both sit centred on their spot (equal distance
+                    // either side of the Tree node).
+                    let irect = Rect::from_center_size(ic, Vec2::new(34.0, 24.0));
                     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(irect).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
                     cui.menu_button(glyph, |ui| self.object_dropdown(ui, forces_icon)).response.on_hover_text(tip);
                 }
             }
+            // Collapsed subtree badge, and double-click to fold/unfold.
+            if self.collapsed.contains(id) && self.doc.children(*id).next().is_some() {
+                let bc = c + Vec2::new(r * 0.8, r * 0.8);
+                painter.circle_filled(bc, 6.5, Color32::from_rgb(70, 110, 170));
+                painter.text(bc, egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(13.0), Color32::WHITE);
+            }
+            if resp.double_clicked() && self.doc.children(*id).next().is_some() {
+                if self.collapsed.remove(id) {
+                    self.graph_restore = Some(*id);
+                } else {
+                    // Remember each shown descendant's place relative to this node.
+                    let mut stack: Vec<u32> = self.doc.children(*id).map(|g| g.id).collect();
+                    while let Some(d) = stack.pop() {
+                        if let Some(s) = spots.get(&d) {
+                            self.collapsed_rel.insert(d, (*s - c) / z);
+                            stack.extend(self.doc.children(d).map(|g| g.id));
+                        }
+                    }
+                    self.collapsed.insert(*id);
+                }
+            }
             if resp.clicked() || resp.secondary_clicked() {
-                clicked = Some(*id);
+                clicked = Some((*id, resp.secondary_clicked()));
             }
             if resp.drag_started() {
                 self.graph_drag = Some(*id);
@@ -2464,7 +2907,7 @@ impl TreeCraft {
         }
         if let (Some(d), Some(p), Some(t)) = (self.graph_drag, pointer, drop_target) {
             if let (Some(a), Some(b)) = (self.doc.get(d), self.doc.get(t)) {
-                painter.text(p + Vec2::new(12.0, -12.0), egui::Align2::LEFT_BOTTOM, format!("Release to move {} under {}", a.name, b.name), egui::FontId::proportional(12.0), Color32::from_gray(20));
+                painter.text(p + Vec2::new(12.0, -12.0), egui::Align2::LEFT_BOTTOM, format!("Release to move {} under {}", a.name, b.name), egui::FontId::proportional(10.5), Color32::from_gray(20));
             }
         }
         if self.graph_drag.is_some() && !ui.input(|i| i.pointer.any_down()) {
@@ -2483,19 +2926,71 @@ impl TreeCraft {
                 }
             }
         }
-        if self.graph_stats {
-            let forces = self.doc.objects.iter().filter(|o| o.kind.is_force()).count();
-            let txt = format!("Forces: {forces}   ·   Collisions: {}", self.doc.objects.len() - forces);
-            painter.text(Pos2::new(rect.center().x, rect.bottom() - 8.0), egui::Align2::CENTER_BOTTOM, txt, egui::FontId::proportional(11.5), Color32::from_gray(25));
-        }
         if self.doc.gens.len() == 1 {
             let c = center(0, 0.0);
-            painter.text(c - Vec2::new(0.0, 80.0), egui::Align2::CENTER_CENTER, "Add to this generator\nto begin modeling", egui::FontId::proportional(15.0), Color32::from_gray(240));
+            painter.text(c - Vec2::new(0.0, 80.0), egui::Align2::CENTER_CENTER, "Add to this generator\nto begin modeling", egui::FontId::proportional(12.0), Color32::from_gray(240));
             painter.arrow(c - Vec2::new(0.0, 58.0), Vec2::new(0.0, 22.0), Stroke::new(1.5, Color32::from_gray(240)));
         }
-        if let Some(id) = clicked {
-            self.selected = Some(id);
-            self.selected_obj = None;
+        // Clicks: Shift adds or takes out a node; a plain click picks it alone (a right-click on
+        // a node that is already picked keeps the others for its menu).
+        if let Some((id, right)) = clicked {
+            self.graph_wire = None;
+            if shift && !right {
+                self.toggle_selected(id);
+            } else {
+                if !(right && self.sel_set.contains(&id)) {
+                    self.sel_set.clear();
+                    self.sel_set.insert(id);
+                }
+                self.selected = Some(id);
+                self.selected_obj = None;
+            }
+        } else if bg_click {
+            // Empty space: a wire under the pointer is picked (Alt-click deletes it at once),
+            // otherwise the selection clears (Shift keeps it).
+            let at = ui.input(|i| i.pointer.interact_pos());
+            let wire = at.and_then(|p| wires.iter().map(|(c, pts)| (*c, polyline_dist(pts, p))).filter(|w| w.1 < 7.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|w| w.0));
+            match wire {
+                Some(c) if alt => {
+                    self.graph_wire = None;
+                    self.detach(c);
+                }
+                Some(c) => {
+                    self.graph_wire = Some(c);
+                    self.say("Wire picked: Delete removes it (Alt-click a wire to remove it at once).");
+                }
+                None => {
+                    self.graph_wire = None;
+                    if !shift {
+                        self.selected = None;
+                        self.sel_set.clear();
+                        self.selected_obj = None;
+                    }
+                }
+            }
+        }
+        // Marquee: nodes inside the box are picked (Shift adds or takes them out).
+        if let Some(start) = self.graph_marquee {
+            let now = ui.input(|i| i.pointer.interact_pos()).unwrap_or(start);
+            let r = Rect::from_two_pos(start, now);
+            painter.rect(r, CornerRadius::same(2), Color32::from_rgba_unmultiplied(120, 170, 255, 30), Stroke::new(1.0, Color32::from_rgb(150, 190, 255)), egui::StrokeKind::Inside);
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.graph_marquee = None;
+                let inside: Vec<u32> = nodes.iter().map(|n| n.0).filter(|id| spots.get(id).is_some_and(|c| r.contains(*c)) && *id != self.doc.root()).collect();
+                if shift {
+                    for id in inside {
+                        self.toggle_selected(id);
+                    }
+                } else if !inside.is_empty() {
+                    self.sel_set = inside.iter().copied().collect();
+                    self.selected = inside.first().copied();
+                    self.selected_obj = None;
+                } else {
+                    self.sel_set.clear();
+                    self.selected = None;
+                }
+                self.graph_wire = None;
+            }
         }
     }
 
@@ -2506,50 +3001,73 @@ impl TreeCraft {
                 s.props_open = false;
             }
             egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
-                if s.selected_obj.is_some() {
-                    s.obj_props(ui);
-                    return;
-                }
-                let sel = s.selected.and_then(|id| s.doc.get(id)).map(|g| (g.id, g.kind));
+                // One header for every kind of selection, so the bars below never move: the name
+                // on the left, the edit modes on the right.
+                let obj = s.selected_obj.and_then(|oid| s.doc.objects.iter().position(|o| o.id == oid));
+                let sel = if obj.is_some() { None } else { s.selected.and_then(|id| s.doc.get(id)).map(|g| (g.id, g.kind)) };
+                let narrow = ui.available_width() < 380.0;
+                let modes_w = if narrow { 3.0 * 30.0 + 8.0 } else { 262.0 };
                 ui.horizontal(|ui| {
-                    match sel {
-                        None => {
-                            ui.label(RichText::new("Nothing selected").size(14.0).color(Color32::from_gray(200)));
-                        }
-                        Some((id, _)) => {
-                            if s.renaming {
-                                let before = s.doc.clone();
-                                let g = s.doc.get_mut(id).unwrap();
-                                let r = ui.add(egui::TextEdit::singleline(&mut g.name).desired_width(140.0));
-                                r.request_focus();
-                                if r.lost_focus() {
-                                    s.renaming = false;
-                                }
-                                if r.changed() {
-                                    s.track_undo(before);
-                                }
-                            } else {
-                                ui.label(RichText::new(&s.doc.get(id).unwrap().name).size(15.0).strong());
-                                if ui.add(egui::Button::new("✏").frame(false)).on_hover_text("Rename (F2)").clicked() {
-                                    s.renaming = true;
+                    ui.set_height(26.0);
+                    let name_w = (ui.available_width() - modes_w - 8.0).max(40.0);
+                    ui.allocate_ui_with_layout(Vec2::new(name_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let name: Option<(String, String)> = match (obj, sel) {
+                            (Some(i), _) => {
+                                let o = &s.doc.objects[i];
+                                Some((format!("{} ", if o.kind.is_force() { "🧲" } else { "🛡" }), o.name.clone()))
+                            }
+                            (_, Some((id, _))) => s.doc.get(id).map(|g| (String::new(), g.name.clone())),
+                            _ => None,
+                        };
+                        match name {
+                            None => {
+                                ui.add(egui::Label::new(RichText::new("Nothing selected").size(14.0).color(Color32::from_gray(200))).truncate());
+                            }
+                            Some((icon, n)) => {
+                                if s.renaming {
+                                    let before = s.doc.clone();
+                                    let text = match (obj, sel) {
+                                        (Some(i), _) => &mut s.doc.objects[i].name,
+                                        (_, Some((id, _))) => &mut s.doc.get_mut(id).unwrap().name,
+                                        _ => unreachable!(),
+                                    };
+                                    let r = ui.add(egui::TextEdit::singleline(text).desired_width((name_w - 10.0).max(40.0)));
+                                    r.request_focus();
+                                    if r.lost_focus() {
+                                        s.renaming = false;
+                                    }
+                                    if r.changed() {
+                                        s.track_undo(before);
+                                    }
+                                } else {
+                                    let tip = obj.map(|i| s.doc.objects[i].kind.tip().to_string()).unwrap_or_else(|| n.clone());
+                                    ui.add(egui::Label::new(RichText::new(format!("{icon}{n}")).size(15.0).strong()).truncate()).on_hover_text(tip);
+                                    if ui.add(egui::Button::new("✏").frame(false)).on_hover_text("Rename (F2)").clicked() {
+                                        s.renaming = true;
+                                    }
                                 }
                             }
                         }
-                    }
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         let mut m = s.edit_mode;
+                        // Hugs the right edge: added right to left, so Hand Draw goes in first.
                         egui::Frame::new().fill(palette(s.theme).entry).corner_radius(6).inner_margin(2).show(ui, |ui| {
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                for (i, t) in [(0, "🌱 Generator"), (1, "✳ Instance"), (2, "✏ Hand Draw")] {
-                                    ui.selectable_value(&mut m, i, RichText::new(t).size(12.0));
-                                }
-                            });
+                            // Icons only when the panel is narrow, so it can shrink.
+                            for (i, icon, t) in [(2, "✏", "Hand Draw"), (1, "✳", "Instance"), (0, "🌱", "Generator")] {
+                                let label = if narrow { icon.to_string() } else { format!("{icon} {t}") };
+                                ui.selectable_value(&mut m, i, RichText::new(label).size(12.0)).on_hover_text(format!("{t} mode"));
+                            }
                         });
                         s.set_edit_mode(m);
                     });
                 });
                 ui.add_space(4.0);
+                if obj.is_some() {
+                    s.obj_props(ui);
+                    return;
+                }
                 match (s.edit_mode, sel) {
                     (1, _) => s.instance_panel(ui),
                     (2, _) => s.hand_panel(ui),
@@ -2574,62 +3092,246 @@ impl TreeCraft {
         }
     }
 
-    /// "Nothing selected": shortcuts, laid out.
+    /// "Nothing selected": the scene's settings, laid out like a generator's with vertical tabs:
+    /// All, shortcuts, the Tree node's own tabs (Global, Wind, Season, LOD, Export), lighting,
+    /// view and preferences.
     fn home(&mut self, ui: &mut egui::Ui) {
-        let w = (ui.available_width() - 8.0) / 2.0;
-        let btn = |ui: &mut egui::Ui, t: &str, w: f32| ui.add(egui::Button::new(RichText::new(t).size(13.5)).min_size(Vec2::new(w, 30.0))).clicked();
-        let head = |ui: &mut egui::Ui, t: &str| {
-            ui.add_space(10.0);
-            ui.label(RichText::new(t).size(15.0).strong());
-        };
-        head(ui, "Edit");
-        ui.horizontal(|ui| {
-            if btn(ui, "🌬 Wind", w) {
-                self.wind_win = true;
-            }
-            if btn(ui, "☀ Lighting", w) {
-                self.light_win = true;
+        let accent = palette(self.theme).accent;
+        let tree_tabs: Vec<(&'static str, &'static str)> = crate::spec::tabs(Kind::Tree).iter().map(|t| (t.icon, t.name)).collect();
+        let mut tabs: Vec<(&str, &str)> = vec![("☰", "All"), ("🏠", "Home")];
+        tabs.extend(tree_tabs.iter().copied());
+        let first_extra = tabs.len();
+        tabs.extend([("☀", "Lighting"), ("👁", "View"), ("⚙", "Preferences")]);
+        self.ensure_tree_name();
+        let mut tab = self.home_tab;
+        let mut pending: Vec<u8> = vec![];
+        let mut tree_changed = false;
+        let before = self.doc.clone();
+        let mut filter = std::mem::take(&mut self.props.filter);
+        let n_tabs = tabs.len();
+        props::tabbed(ui, "home_tabs", accent, &tabs, &mut tab, &mut filter, |ui, t, f| {
+            self.props.filter = f.to_string();
+            let shown: Vec<usize> = if t == 0 { (1..n_tabs).collect() } else { vec![t] };
+            for k in shown {
+                if k == 1 {
+                    if !f.is_empty() {
+                        continue;
+                    }
+                    // Width from inside each box, so two buttons always fit and never push the
+                    // panel wider.
+                    let btn = |ui: &mut egui::Ui, t: &str, w: f32| ui.add(egui::Button::new(RichText::new(t).size(13.0)).truncate().min_size(Vec2::new(w, 28.0))).clicked();
+                    let half = |ui: &egui::Ui| ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).floor().max(30.0);
+                    props::category(ui, egui::Id::new("home_actions"), "Actions", |ui| {
+                        let w = half(ui);
+                        ui.horizontal(|ui| {
+                            if btn(ui, "🎲 Randomize", w) {
+                                pending.push(0);
+                            }
+                            if btn(ui, if self.ao { "◑ Remove AO" } else { "◑ Compute AO" }, w) {
+                                self.ao = !self.ao;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if btn(ui, "📤 Export...", w) {
+                                pending.push(1);
+                            }
+                            if btn(ui, "🌐 Select tree node", w) {
+                                pending.push(2);
+                            }
+                        });
+                    });
+                    props::category(ui, egui::Id::new("home_file"), "File", |ui| {
+                        let w = half(ui);
+                        ui.horizontal(|ui| {
+                            if btn(ui, "📄 New...", w) {
+                                self.new_win = true;
+                            }
+                            if btn(ui, "📂 Open...", w) {
+                                pending.push(3);
+                            }
+                        });
+                        let full = ui.available_width().floor();
+                        if btn(ui, "📚 Browse samples...", full) {
+                            self.new_win = true;
+                        }
+                    });
+                    props::category(ui, egui::Id::new("home_tips"), "Tips", |ui| {
+                        ui.label(RichText::new("Click a generator in the graph to edit it. Drag a generator onto another to move it there. Right-click any number to reset it. The tabs on the left hold the tree's own settings and the lighting, view and preferences.").size(12.0).weak());
+                    });
+                } else if k < first_extra {
+                    let name = tree_tabs[k - 2].1;
+                    let materials: Vec<String> = self.doc.materials.iter().map(|m| m.name.clone()).collect();
+                    let meshes: Vec<String> = self.doc.meshes.iter().map(|m| m.name.clone()).collect();
+                    let sets: Vec<String> = self.doc.material_sets.iter().map(|s| s.name.clone()).collect();
+                    let disps: Vec<String> = self.doc.displacements.iter().map(|d| d.name.clone()).collect();
+                    let area_names: Vec<String> = self.area_names();
+                    let ctx = props::Ctx { areas: &area_names, accent, materials: &materials, meshes: &meshes, sets: &sets, displacements: &disps };
+                    let root = self.doc.root();
+                    if let Some(g) = self.doc.get_mut(root) {
+                        tree_changed |= props::tab_sections(ui, g, Some(name), &mut self.props, &ctx);
+                    }
+                    if name == "Wind" {
+                        self.wind_ui(ui, false);
+                    }
+                } else {
+                    match k - first_extra {
+                        0 => self.light_ui(ui),
+                        1 => {
+                            props::category(ui, egui::Id::new("home_view"), "Viewport", |ui| self.prefs_section(ui, 2));
+                            props::category(ui, egui::Id::new("home_look"), "Appearance", |ui| self.prefs_section(ui, 1));
+                        }
+                        _ => {
+                            props::category(ui, egui::Id::new("home_general"), "General", |ui| self.prefs_section(ui, 0));
+                            props::category(ui, egui::Id::new("home_library"), "Library", |ui| self.prefs_section(ui, 3));
+                        }
+                    }
+                }
             }
         });
-        ui.horizontal(|ui| {
-            if btn(ui, "🌐 Global properties", w) {
-                self.selected = Some(self.doc.root());
+        self.props.filter = filter;
+        self.home_tab = tab;
+        if tree_changed {
+            // The Tree's Name setting names the document, as it does when the Tree node is picked.
+            if let Some(n) = self.doc.tree().texts.get("TreeCraft:Name").cloned().filter(|n| !n.is_empty()) {
+                self.doc.name = n;
             }
-            if btn(ui, "⚙ Window properties", w) {
-                self.prefs_open = true;
-            }
-        });
-        head(ui, "Actions");
-        ui.horizontal(|ui| {
-            if btn(ui, "🌬 Wind wizard...", w) {
-                self.wind_win = true;
-            }
-            if btn(ui, if self.ao { "◑ Remove AO" } else { "◑ Compute AO" }, w) {
-                self.ao = !self.ao;
-            }
-        });
-        ui.horizontal(|ui| {
-            if btn(ui, "🎲 Randomize", w) {
-                self.randomize(false);
-            }
-            if btn(ui, "📤 Export...", w) {
-                self.export_obj();
-            }
-        });
-        head(ui, "File");
-        ui.horizontal(|ui| {
-            if btn(ui, "📄 New...", w) {
-                self.new_win = true;
-            }
-            if btn(ui, "📂 Open...", w) {
-                self.open();
-            }
-        });
-        if btn(ui, "📚 Browse samples...", w * 2.0 + 6.0) {
-            self.new_win = true;
+            self.track_undo(before);
         }
-        head(ui, "Tips");
-        ui.label(RichText::new("Click a generator in the graph to edit it. Drag a generator onto another to move it there. Right-click any number to reset it.").size(12.5).weak());
+        for p in pending {
+            match p {
+                0 => self.randomize(false),
+                1 => self.export_obj(),
+                2 => self.selected = Some(self.doc.root()),
+                _ => self.open(),
+            }
+        }
+    }
+
+    /// Wind settings (the Wind window, and the nothing-selected view's Wind tab, where the
+    /// Tree's own Strength and Frequency rows come first so `with_values` is off).
+    fn wind_ui(&mut self, ui: &mut egui::Ui, with_values: bool) {
+        let accent = palette(self.theme).accent;
+        let (mut st, mut fq) = self.doc.wind();
+        let mut bones = self.doc.tree().b("TreeCraft:Wind:Bones");
+        let mut joints = self.doc.tree().f("TreeCraft:Wind:Joints").max(1.0);
+        let mut set: Vec<(&str, f32)> = vec![];
+        let mut play = self.wind_on;
+        props::category(ui, egui::Id::new("wind_main"), if with_values { "Wind" } else { "Preview" }, |ui| {
+            props::check_row(ui, "Play", &mut play, "Animate the tree in the 3D view");
+            if with_values {
+                if props::num_row(ui, egui::Id::new("wind_st"), "Strength", &mut st, 0.0, 2.0, 0.35, accent) {
+                    set.push(("TreeCraft:Wind:Strength", st));
+                }
+                if props::num_row(ui, egui::Id::new("wind_fq"), "Frequency", &mut fq, 0.05, 3.0, 0.6, accent) {
+                    set.push(("TreeCraft:Wind:Frequency", fq));
+                }
+            }
+            props::label_row(ui, "Presets", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (n, s, f) in [("Calm", 0.15, 0.4), ("Breeze", 0.35, 0.6), ("Windy", 0.9, 0.9), ("Storm", 1.8, 1.4)] {
+                        if ui.button(n).on_hover_text(format!("Strength {s}, frequency {f}, and play")).clicked() {
+                            set.push(("TreeCraft:Wind:Strength", s));
+                            set.push(("TreeCraft:Wind:Frequency", f));
+                            play = true;
+                        }
+                    }
+                });
+            });
+        });
+        props::category(ui, egui::Id::new("wind_bones"), "Bones", |ui| {
+            if props::check_row(ui, "Rig with bones", &mut bones, "On: export skeletal bones/joints to drive branch and trunk animation. Off: animate from mesh vertex attributes (vertex colors).") {
+                set.push(("TreeCraft:Wind:Bones", bones as i32 as f32));
+            }
+            if bones && props::num_row(ui, egui::Id::new("wind_joints"), "Joints per branch", &mut joints, 1.0, 8.0, 1.0, accent) {
+                set.push(("TreeCraft:Wind:Joints", joints.round()));
+            }
+        });
+        self.wind_on = play;
+        for (k, v) in set {
+            self.set_tree_value(k, v);
+        }
+    }
+
+    /// Lighting settings (the Lighting window and the nothing-selected view's Lighting tab).
+    fn light_ui(&mut self, ui: &mut egui::Ui) {
+        let accent = palette(self.theme).accent;
+        props::category(ui, egui::Id::new("light_main"), "Light", |ui| {
+            props::num_row(ui, egui::Id::new("light_yaw"), "Direction", &mut self.light_yaw, -3.14, 3.14, 0.7, accent);
+            props::num_row(ui, egui::Id::new("light_pitch"), "Height", &mut self.light_pitch, 0.05, 1.5, 0.9, accent);
+            props::check_row(ui, "Ambient occlusion", &mut self.ao, "");
+            props::check_row(ui, "Ground shadow", &mut self.shadow, "");
+        });
+    }
+
+    /// One Preferences category: 0 General, 1 Appearance, 2 Viewport, 3 Library. Rows like the
+    /// generator settings.
+    fn prefs_section(&mut self, ui: &mut egui::Ui, cat: usize) {
+        match cat {
+            1 => {
+                let mut th = self.theme;
+                props::label_row(ui, "Theme", |ui| {
+                    egui::ComboBox::from_id_salt("pref_theme").truncate().width((ui.available_width() - 30.0).max(60.0)).selected_text(if th == Theme::Blender { "Blender dark" } else { "Grove (green)" }).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut th, Theme::Blender, "Blender dark");
+                        ui.selectable_value(&mut th, Theme::Grove, "Grove (TreeCraft green)");
+                    });
+                });
+                if th != self.theme {
+                    self.theme = th;
+                    apply_theme(ui.ctx(), th);
+                }
+                let accent = palette(self.theme).accent;
+                if props::num_row(ui, egui::Id::new("pref_scale"), "Interface size", &mut self.ui_scale, 0.75, 1.75, 1.0, accent) {
+                    ui.ctx().set_zoom_factor(self.ui_scale);
+                }
+            }
+            2 => {
+                props::label_row(ui, "Background", |ui| {
+                    let names = ["Sky", "Grey", "Dark"];
+                    egui::ComboBox::from_id_salt("pref_bg").truncate().width((ui.available_width() - 30.0).max(60.0)).selected_text(names[self.backdrop.min(2) as usize]).show_ui(ui, |ui| {
+                        for (k, n) in names.iter().enumerate() {
+                            ui.selectable_value(&mut self.backdrop, k as u8, *n);
+                        }
+                    });
+                });
+                props::check_row(ui, "Ground", &mut self.ground, "");
+                props::check_row(ui, "Grid", &mut self.grid, "");
+                props::check_row(ui, "Shadow", &mut self.shadow, "");
+                props::check_row(ui, "Polygon counts", &mut self.stats_box, "");
+                props::check_row(ui, "Axis gizmo", &mut self.gizmo, "");
+                props::check_row(ui, "Orthographic", &mut self.cam.ortho, "Orthographic camera");
+            }
+            3 => {
+                props::label_row(ui, "Folder", |ui| {
+                    ui.add(egui::Label::new(short_path(&self.library)).truncate()).on_hover_text("Startup files (File > New) and samples (Browse samples) live here, beside TreeCraft. Edit a file there and save it in place: new trees start from it.");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("📂 Open folder").clicked() {
+                        open_folder(&self.library);
+                    }
+                    if ui.button("Choose...").on_hover_text("Use another library folder").clicked() {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                            seed_library(&d);
+                            self.library = d;
+                        }
+                    }
+                });
+            }
+            _ => {
+                props::check_row(ui, "Play wind", &mut self.wind_on, "");
+                let mut all = self.graph_names == 1;
+                if props::check_row(ui, "All names in graph", &mut all, "Off: only the selected generator's name") {
+                    self.graph_names = all as usize;
+                }
+                props::check_row(ui, "Graph bottom to top", &mut self.graph_vertical, "");
+                props::check_row(ui, "Graph statistics", &mut self.graph_info, "");
+                props::check_row(ui, "Polygons on nodes", &mut self.graph_stats, "");
+                props::check_row(ui, "Start screen", &mut self.start_on_launch, "Show the start screen on launch");
+                props::label_row(ui, "Undo steps", |ui| {
+                    ui.label(RichText::new(format!("{}", self.undo.len())).weak());
+                });
+            }
+        }
     }
 
     /// First-pass settings for the Bake / Extend photogrammetry helper nodes. The values
@@ -2671,13 +3373,40 @@ impl TreeCraft {
         ui.add_space(4.0);
     }
 
+    /// The Tree's Name setting starts as the document's name; set in the saved copy too, so
+    /// only showing it doesn't mark the file changed.
+    fn ensure_tree_name(&mut self) {
+        let root = self.doc.root();
+        if self.doc.tree().texts.contains_key("TreeCraft:Name") {
+            return;
+        }
+        let n = self.doc.name.clone();
+        for d in [&mut self.doc, &mut self.saved] {
+            if let Some(g) = d.get_mut(root) {
+                g.texts.insert("TreeCraft:Name".into(), n.clone());
+            }
+        }
+    }
+
     fn gen_props(&mut self, ui: &mut egui::Ui, id: u32) {
+        if id == self.doc.root() {
+            self.ensure_tree_name();
+        }
+        // The other selected generators of the same kind are edited together: rows where their
+        // values differ show "—", and whatever is changed is set on all of them.
+        let peers = self.peers(id);
+        self.props.mixed = self.mixed_keys(id, &peers);
         let before = self.doc.clone();
         let materials: Vec<String> = self.doc.materials.iter().map(|m| m.name.clone()).collect();
         let meshes: Vec<String> = self.doc.meshes.iter().map(|m| m.name.clone()).collect();
         let sets: Vec<String> = self.doc.material_sets.iter().map(|s| s.name.clone()).collect();
         let disps: Vec<String> = self.doc.displacements.iter().map(|d| d.name.clone()).collect();
-        let ctx = props::Ctx { accent: palette(self.theme).accent, materials: &materials, meshes: &meshes, sets: &sets, displacements: &disps };
+        let area_names: Vec<String> = self.area_names();
+        let ctx = props::Ctx { areas: &area_names, accent: palette(self.theme).accent, materials: &materials, meshes: &meshes, sets: &sets, displacements: &disps };
+        // Scene forces and which ones bend this generator (rendered as a Forces category below).
+        let force_rows: Vec<(u32, ObjKind, String, bool, bool)> = self.doc.objects.iter().filter(|o| o.kind.is_force()).map(|o| (o.id, o.kind, o.name.clone(), o.on, self.doc.get(id).is_some_and(|g| g.forces.contains(&o.id)))).collect();
+        let mut add_force: Option<ObjKind> = None;
+        let mut select_force: Option<u32> = None;
         let g = self.doc.get_mut(id).unwrap();
         if matches!(g.kind, Kind::Bake | Kind::Extend) {
             Self::photogrammetry_props(ui, g);
@@ -2687,33 +3416,95 @@ impl TreeCraft {
             g.texts.insert("TreeCraft:Name".into(), before.name.clone());
             name = Some(before.name.clone());
         }
-        let changed = props::show(ui, g, &mut self.props, &ctx);
+        let accent = ctx.accent;
+        let changed = props::show(ui, g, &mut self.props, &ctx, |_| {}, |ui, g, st| {
+            let mut ch = false;
+            props::category(ui, egui::Id::new(("gen_forces", id)), "🧲 Forces", |ui| {
+                if force_rows.is_empty() {
+                    ui.label(RichText::new("No forces in the scene yet. Add one below.").size(11.0).weak());
+                }
+                // One row per scene force: on/off and name in the label column, then its amount
+                // for this generator with variance and a profile curve, like any other setting.
+                for (fid, kind, nm, on_scene, _) in &force_rows {
+                    let label = format!("{} {}{}", force_glyph(*kind), nm, if *on_scene { "" } else { " (off)" });
+                    let (c, pick) = props::force_row(ui, g, st, *fid, &label, accent);
+                    ch |= c;
+                    if pick {
+                        select_force = Some(*fid);
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    ui.menu_button("➕ Add force", |ui| {
+                        for k in ObjKind::FORCES {
+                            if ui.button(k.label()).on_hover_text(k.tip()).clicked() {
+                                add_force = Some(k);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            });
+            ch
+        });
         if g.kind == Kind::Tree {
             if let Some(n) = g.texts.get("TreeCraft:Name").cloned().filter(|n| Some(n) != name.as_ref() || *n != before.name) {
                 self.doc.name = n;
             }
         }
-        // Per-generator force slots: every scene force, on/off for this generator.
-        let scene_forces: Vec<(u32, String, bool)> = self.doc.objects.iter().filter(|o| o.kind.is_force()).map(|o| (o.id, o.name.clone(), o.on)).collect();
-        if !scene_forces.is_empty() {
-            egui::CollapsingHeader::new("🧲 Forces").default_open(false).show(ui, |ui| {
-                ui.label(RichText::new("Which scene forces bend this generator (add forces from the top Objects menu)").size(11.0).weak());
-                for (fid, fname, on_scene) in &scene_forces {
-                    let mut on = self.doc.get(id).unwrap().forces.contains(fid);
-                    let label = if *on_scene { fname.clone() } else { format!("{fname} (muted)") };
-                    if ui.checkbox(&mut on, label).changed() {
-                        let g = self.doc.get_mut(id).unwrap();
-                        if on {
-                            if !g.forces.contains(fid) { g.forces.push(*fid); }
-                        } else {
-                            g.forces.retain(|x| x != fid);
+        // "Add displacement" from the branch's Displacement dropdown: create the asset (it shows in
+        // the Displacements editor) and point the chosen map at it.
+        if let Some(t) = self.props.add_disp.take() {
+            let n = self.doc.displacements.len() + 1;
+            self.doc.displacements.push(model::DispAsset::new(&format!("Displacement {n}")));
+            let newidx = self.doc.displacements.len() - 1;
+            if let Some(g) = self.doc.get_mut(id) {
+                match t {
+                    props::AddDisp::Base => g.disp_map = Some(newidx),
+                    props::AddDisp::Layer(li) => {
+                        if let Some(l) = g.disp_layers.get_mut(li) {
+                            l.map = Some(newidx);
                         }
                     }
                 }
-            });
+            }
+            self.editors.tab = 3;
+            self.editors.disp = newidx;
+            self.dirty = true;
         }
+        if let Some(k) = add_force {
+            let height = (self.mesh.max.y - self.mesh.min.y).max(1.0);
+            let n = self.doc.objects.iter().filter(|o| o.kind == k).count() + 1;
+            let mut o = SceneObj::new(k, n, height);
+            let nid = self.doc.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+            o.id = nid;
+            self.fit_object(&mut o);
+            self.doc.objects.push(o);
+            if let Some(g) = self.doc.get_mut(id) {
+                if !g.forces.contains(&nid) {
+                    g.forces.push(nid);
+                }
+            }
+            self.dirty = true;
+        }
+        if !peers.is_empty() {
+            if let (Some(old), Some(new)) = (before.get(id).cloned(), self.doc.get(id).cloned()) {
+                if old != new {
+                    for pid in &peers {
+                        if let Some(pg) = self.doc.get_mut(*pid) {
+                            apply_edit(&old, &new, pg);
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+        }
+        self.props.mixed.clear();
         if changed || self.doc != before {
             self.track_undo(before);
+        }
+        if let Some(oid) = select_force {
+            self.select_object(oid);
         }
         if let Some((gid, key, profile)) = self.props.open_curve.take() {
             let pos = ui.ctx().pointer_latest_pos().map(|p| p + Vec2::new(14.0, 8.0)).unwrap_or(Pos2::new(420.0, 300.0));
@@ -2793,28 +3584,62 @@ impl TreeCraft {
 
     /// The UV tab: the selected generator's texture with its triangles laid out in texture space.
     fn uv_view(&mut self, ui: &mut egui::Ui) {
-        let (r, resp) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let (r, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let p = ui.painter_at(r);
         p.rect_filled(r, CornerRadius::same(4), palette(self.theme).entry);
         let Some(g) = self.selected.and_then(|id| self.doc.get(id)) else {
             p.text(r.center(), egui::Align2::CENTER_CENTER, "Select a generator to see its UVs", egui::FontId::proportional(13.0), Color32::from_gray(150));
             return;
         };
-        let side = (r.width().min(r.height() - 24.0) - 16.0).max(40.0);
-        let sq = Rect::from_min_size(Pos2::new(r.center().x - side * 0.5, r.top() + 8.0), Vec2::splat(side));
+        let gid = g.id;
+        let gname = g.name.clone();
+        let mat = g.material;
+        // Pan by dragging, zoom with the wheel around the pointer; Fit puts the picture back.
+        let side0 = (r.width().min(r.height() - 24.0) - 16.0).max(40.0);
+        if resp.dragged() {
+            self.uv_pan += resp.drag_delta();
+        }
+        if resp.hovered() {
+            let z = ui.input(|i| i.smooth_scroll_delta.y);
+            if z != 0.0 {
+                let old = self.uv_zoom;
+                self.uv_zoom = (self.uv_zoom * (z * 0.002).exp()).clamp(0.1, 40.0);
+                if let Some(at) = resp.hover_pos() {
+                    let c = Pos2::new(r.center().x, r.top() + 8.0 + side0 * 0.5) + self.uv_pan;
+                    self.uv_pan += (at - c) * (1.0 - self.uv_zoom / old);
+                }
+            }
+        }
+        let side = side0 * self.uv_zoom;
+        let centre = Pos2::new(r.center().x, r.top() + 8.0 + side0 * 0.5) + self.uv_pan;
+        let sq = Rect::from_center_size(centre, Vec2::splat(side));
         panels::checker(&p, sq, 8.0);
-        let mat = self.doc.gens.iter().find(|x| x.id == g.id).and_then(|x| x.material);
         if let Some(t) = mat.and_then(|i| self.pics.color.get(i)).and_then(|t| t.as_ref()) {
             p.image(t.id(), sq, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
+        let areas: Vec<[[f32; 2]; 4]> = mat.and_then(|i| self.doc.materials.get(i)).map(|m| m.uv_areas.iter().map(|a| a.pts).collect()).unwrap_or_default();
         let to = |uv: [f32; 2]| Pos2::new(sq.left() + uv[0] * side, sq.bottom() - uv[1] * side);
+        // Where a vertex lands on the picture: inside its UV area when it has one.
+        let place = |v: &crate::gen::Vtx| -> [f32; 2] {
+            match areas.get((v.area as usize).wrapping_sub(1)) {
+                Some(q) if v.area > 0 => {
+                    let (u, w) = render::area_point(q, v.uv[0].rem_euclid(1.0), v.uv[1].rem_euclid(1.0));
+                    [u, w]
+                }
+                _ => v.uv,
+            }
+        };
+        for q in &areas {
+            let poly: Vec<Pos2> = q.iter().map(|&c| to(c)).collect();
+            p.add(egui::Shape::closed_line(poly, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 220, 120, 140))));
+        }
         // Leaves share their uvs, so each edge is drawn once.
         let mut seen = std::collections::HashSet::new();
         let q = |uv: [f32; 2]| ((uv[0] * 2048.0) as i32, (uv[1] * 2048.0) as i32);
         let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 225, 240, 200));
-        for t in self.mesh.tris.iter().filter(|t| self.mesh.v[t[0] as usize].gen == g.id) {
+        for t in self.mesh.tris.iter().filter(|t| self.mesh.v[t[0] as usize].gen == gid) {
             for k in 0..3 {
-                let (a, b) = (self.mesh.v[t[k] as usize].uv, self.mesh.v[t[(k + 1) % 3] as usize].uv);
+                let (a, b) = (place(&self.mesh.v[t[k] as usize]), place(&self.mesh.v[t[(k + 1) % 3] as usize]));
                 let key = if q(a) < q(b) { (q(a), q(b)) } else { (q(b), q(a)) };
                 if seen.len() < 20_000 && seen.insert(key) {
                     p.line_segment([to(a), to(b)], stroke);
@@ -2823,8 +3648,13 @@ impl TreeCraft {
         }
         p.rect_stroke(sq, CornerRadius::ZERO, Stroke::new(1.0, Color32::from_gray(90)), egui::StrokeKind::Outside);
         let mname = mat.and_then(|i| self.doc.materials.get(i)).map_or("no material".to_string(), |m| m.name.clone());
-        p.text(Pos2::new(r.center().x, sq.bottom() + 6.0), egui::Align2::CENTER_TOP, format!("{} · {} · {} edges", g.name, mname, seen.len()), egui::FontId::proportional(11.5), Color32::from_gray(170));
-        resp.on_hover_text("UV layout: where each triangle of the selected generator takes its picture from");
+        p.text(Pos2::new(r.center().x, r.bottom() - 4.0), egui::Align2::CENTER_BOTTOM, format!("{} · {} · {} edges", gname, mname, seen.len()), egui::FontId::proportional(11.5), Color32::from_gray(170));
+        let fit = Rect::from_min_size(Pos2::new(r.right() - 52.0, r.top() + 6.0), Vec2::new(46.0, 22.0));
+        if ui.put(fit, egui::Button::new("Fit")).on_hover_text("Fit the picture back in view").clicked() {
+            self.uv_zoom = 1.0;
+            self.uv_pan = Vec2::ZERO;
+        }
+        resp.on_hover_text("UV layout of the selected generator: drag to pan, scroll to zoom. Yellow outlines are the material's UV areas.");
     }
 
     // ------------------------------------------------------------------ tree window
@@ -2926,14 +3756,11 @@ impl TreeCraft {
                     });
                 });
                 group(ui, "View", &mut |ui| {
-                    ui.menu_button(s("🌐 Render"), |ui| {
-                        ui.radio_value(&mut self.wireframe, false, "Shaded");
-                        ui.radio_value(&mut self.wireframe, true, "Wireframe");
-                        ui.checkbox(&mut self.cam.ortho, "Orthographic");
-                    });
+                    ui.menu_button(s("🌐 Render"), |ui| self.render_menu(ui));
                     ui.menu_button(s("👁 Show"), |ui| {
                         ui.checkbox(&mut self.show_branches, "Branches");
                         ui.checkbox(&mut self.show_leaves, "Leaves and fronds");
+                        ui.checkbox(&mut self.show_splines, "Splines").on_hover_text("Every branch's spine as a line");
                         ui.checkbox(&mut self.stats_box, "Polygon counts");
                     });
                     ui.toggle_value(&mut self.gizmo, s("🎯 Gizmo"));
@@ -2980,7 +3807,17 @@ impl TreeCraft {
         self.spine_lines(ui, rect);
         // Right-drag always orbits (even in Instance/Hand Draw modes); left-drag orbits when a tool
         // isn't using it; middle-drag or Shift+drag pans.
-        if (resp.dragged_by(egui::PointerButton::Primary) && !shift && !tool_busy) || resp.dragged_by(egui::PointerButton::Secondary) {
+        // Ctrl-drag: a marquee picks generators (or instances in Instance mode); with Shift too
+        // it adds or takes them out.
+        let ctrl = ui.input(|i| i.modifiers.command);
+        if resp.drag_started_by(egui::PointerButton::Primary) && ctrl && !tool_busy && self.edit_mode != 2 {
+            self.view_marquee = ui.input(|i| i.pointer.press_origin());
+        }
+        let marquee = self.view_marquee.is_some();
+        if marquee {
+            self.view_marquee_ui(ui, rect, shift);
+        }
+        if (resp.dragged_by(egui::PointerButton::Primary) && !shift && !tool_busy && !marquee) || resp.dragged_by(egui::PointerButton::Secondary) {
             let d = resp.drag_delta();
             self.cam.yaw -= d.x * 0.008;
             self.cam.pitch = (self.cam.pitch + d.y * 0.006).clamp(-1.45, 1.45);
@@ -3001,13 +3838,33 @@ impl TreeCraft {
             // 3D view; empty space clears the selection. Hand Draw's placing tools use the click.
             if let Some(p) = resp.interact_pointer_pos() {
                 if self.edit_mode == 0 {
-                    self.selected = render::pick(&self.cam, rect, &self.mesh, p);
+                    // A force or collision drawn in the view takes the click first.
+                    if let Some(oid) = self.pick_object(rect, p) {
+                        self.select_object(oid);
+                    } else {
+                        // Shift-click adds a generator or takes it out again.
+                        match render::pick(&self.cam, rect, &self.mesh, p) {
+                            Some(id) if shift => self.toggle_selected(id),
+                            hit => {
+                                self.selected = hit;
+                                self.sel_set = hit.into_iter().collect();
+                                self.selected_obj = None;
+                            }
+                        }
+                    }
                 } else if !(self.edit_mode == 2 && matches!(self.hand_tool, 2 | 4)) {
                     let hit = render::pick_inst(&self.cam, rect, &self.mesh, p);
-                    if self.edit_mode == 1 || hit.is_some() {
-                        self.selected = hit.map(|h| h.0);
+                    if self.edit_mode == 1 && shift {
+                        if let Some(k) = hit.map(|h| h.1).filter(|&k| k != 0) {
+                            self.toggle_inst(k);
+                        }
+                    } else {
+                        if self.edit_mode == 1 || hit.is_some() {
+                            self.selected = hit.map(|h| h.0);
+                        }
+                        self.sel_inst = hit.map(|h| h.1).filter(|&k| k != 0);
+                        self.sel_insts = self.sel_inst.into_iter().collect();
                     }
-                    self.sel_inst = hit.map(|h| h.1).filter(|&k| k != 0);
                 }
             }
         }
@@ -3050,10 +3907,7 @@ impl TreeCraft {
                 }
             }
             ui.separator();
-            ui.menu_button("Render mode", |ui| {
-                ui.radio_value(&mut self.wireframe, false, "Shaded");
-                ui.radio_value(&mut self.wireframe, true, "Wireframe");
-            });
+            ui.menu_button("Render mode", |ui| self.render_menu(ui));
             ui.menu_button("Visibility", |ui| {
                 ui.checkbox(&mut self.show_branches, "Branches");
                 ui.checkbox(&mut self.show_leaves, "Leaves and fronds");
@@ -3072,6 +3926,7 @@ impl TreeCraft {
         let (wind, freq) = self.doc.wind();
         let sh = Shading {
             wireframe: self.wireframe,
+            mode: self.render_mode,
             show_leaves: self.show_leaves,
             show_branches: self.show_branches,
             grid: self.grid,
@@ -3086,6 +3941,8 @@ impl TreeCraft {
             ao: self.ao,
             ground: self.ground,
             shadow: self.shadow,
+            backdrop: self.backdrop,
+            areas: self.doc.materials.iter().map(|m| m.uv_areas.iter().map(|a| a.pts).collect()).collect(),
             mats: self
                 .doc
                 .materials
@@ -3105,6 +3962,8 @@ impl TreeCraft {
                 })
                 .collect(),
             sel_inst: if self.edit_mode == 1 { self.sel_inst } else { None },
+            sel_insts: if self.edit_mode == 1 { self.sel_insts.iter().copied().collect() } else { vec![] },
+            sel_gens: self.sel_set.iter().copied().collect(),
             atlas: self.pics.atlas_img.clone(),
             cells: self.pics.cells.clone(),
         };
@@ -3223,6 +4082,16 @@ impl TreeCraft {
         let value = g.f(&ce.key);
         let default = row.and_then(|r| if ce.profile { r.def_profile.clone() } else { r.def_parent.clone() }).unwrap_or_else(|| Curve::flat(1.0));
         let col = if ce.profile { props::PROFILE_COL } else { props::PARENT_COL };
+        // Parent curves: the parent and the ancestors above it (up to four), for the level list.
+        let mut levels: Vec<String> = vec![];
+        if !ce.profile {
+            let mut up = g.parent;
+            while let Some(pid) = up.filter(|_| levels.len() < 5) {
+                let Some(pg) = self.doc.get(pid) else { break };
+                levels.push(if levels.is_empty() { format!("Parent: {}", pg.name) } else { pg.name.clone() });
+                up = pg.parent;
+            }
+        }
         let mut changed = false;
         let mut close = false;
         // Open next to the clicked parameter, kept on screen.
@@ -3230,7 +4099,7 @@ impl TreeCraft {
         let pos = Pos2::new(ce.pos.x.clamp(screen.left() + 8.0, (screen.right() - 580.0).max(screen.left() + 8.0)), ce.pos.y.clamp(screen.top() + 8.0, (screen.bottom() - 360.0).max(screen.top() + 8.0)));
         let size = self.curve_size;
         let resp = egui::Window::new("Curve editor").id(egui::Id::new("curve_editor")).title_bar(false).resizable(true).collapsible(false).fixed_pos(pos).default_size(size).min_width(360.0).min_height(260.0).show(ctx, |ui| {
-            let (ch, cl) = curve::editor(ui, &mut c, &mut ce.st, col, value, &default);
+            let (ch, cl) = curve::editor(ui, &mut c, &mut ce.st, col, value, &default, &levels);
             changed = ch;
             close = cl;
         });
@@ -3238,8 +4107,12 @@ impl TreeCraft {
         let (gid, key, profile) = (ce.gen, ce.key.clone(), ce.profile);
         if changed {
             let before = self.doc.clone();
-            if let Some(g) = self.doc.get_mut(gid) {
-                g.set_curve(&key, profile, c);
+            // Every selected generator of the same kind gets the curve.
+            let all: Vec<u32> = std::iter::once(gid).chain(self.peers(gid)).collect();
+            for id in all {
+                if let Some(g) = self.doc.get_mut(id) {
+                    g.set_curve(&key, profile, c.clone());
+                }
             }
             self.track_undo(before);
         }
@@ -3281,57 +4154,9 @@ impl TreeCraft {
                     }
                 });
                 ui.separator();
-                ui.vertical(|ui| match self.prefs_cat {
-                    1 => {
-                        let mut th = self.theme;
-                        ui.label(RichText::new("Theme").strong());
-                        ui.radio_value(&mut th, Theme::Blender, "Blender dark");
-                        ui.radio_value(&mut th, Theme::Grove, "Grove (TreeCraft green)");
-                        if th != self.theme {
-                            self.theme = th;
-                            apply_theme(ui.ctx(), th);
-                        }
-                        ui.add_space(6.0);
-                        if ui.add(egui::Slider::new(&mut self.ui_scale, 0.75..=1.75).text("Interface size")).changed() {
-                            ui.ctx().set_zoom_factor(self.ui_scale);
-                        }
-                    }
-                    2 => {
-                        ui.checkbox(&mut self.ground, "Ground");
-                        ui.checkbox(&mut self.grid, "Grid");
-                        ui.checkbox(&mut self.shadow, "Shadow");
-                        ui.checkbox(&mut self.stats_box, "Polygon counts");
-                        ui.checkbox(&mut self.gizmo, "Axis gizmo");
-                        ui.checkbox(&mut self.cam.ortho, "Orthographic camera");
-                    }
-                    3 => {
-                        ui.label(RichText::new("Library").strong());
-                        ui.label(format!("Startup files (File > New) and samples (Browse samples) live in:\n{}", self.library.display()));
-                        ui.label(RichText::new("Edit a file there and save it in place: new trees start from it.").weak());
-                        ui.horizontal(|ui| {
-                            if ui.button("📂 Open folder").clicked() {
-                                open_folder(&self.library);
-                            }
-                            if ui.button("Choose folder...").clicked() {
-                                #[cfg(not(target_arch = "wasm32"))]
-                                if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                                    seed_library(&d);
-                                    self.library = d;
-                                }
-                            }
-                        });
-                    }
-                    _ => {
-                        ui.label(RichText::new("General").strong());
-                        ui.checkbox(&mut self.wind_on, "Play wind");
-                        ui.radio_value(&mut self.graph_names, 1, "Show all generator names in the graph");
-                        ui.radio_value(&mut self.graph_names, 0, "Show only the selected name");
-                        ui.checkbox(&mut self.graph_vertical, "Graph grows bottom to top");
-                        ui.checkbox(&mut self.graph_info, "Show graph statistics");
-                        ui.checkbox(&mut self.graph_stats, "Show polygon counts on nodes");
-                        ui.checkbox(&mut self.start_on_launch, "Show the start screen on launch");
-                        ui.label(RichText::new(format!("Undo steps kept: {}", self.undo.len())).weak());
-                    }
+                ui.vertical(|ui| {
+                    let cat = self.prefs_cat;
+                    self.prefs_section(ui, cat);
                 });
             });
         });
@@ -3453,47 +4278,11 @@ impl TreeCraft {
         }
 
         let mut open = self.wind_win;
-        egui::Window::new("Wind").open(&mut open).collapsible(false).show(ctx, |ui| {
-            ui.checkbox(&mut self.wind_on, "Play wind");
-            let (mut st, mut fq) = self.doc.wind();
-            if ui.add(egui::Slider::new(&mut st, 0.0..=2.0).text("Strength")).changed() {
-                self.set_tree_value("TreeCraft:Wind:Strength", st);
-            }
-            if ui.add(egui::Slider::new(&mut fq, 0.05..=3.0).text("Frequency")).changed() {
-                self.set_tree_value("TreeCraft:Wind:Frequency", fq);
-            }
-            ui.horizontal(|ui| {
-                for (n, s, f) in [("Calm", 0.15, 0.4), ("Breeze", 0.35, 0.6), ("Windy", 0.9, 0.9), ("Storm", 1.8, 1.4)] {
-                    if ui.button(n).clicked() {
-                        self.set_tree_value("TreeCraft:Wind:Strength", s);
-                        self.set_tree_value("TreeCraft:Wind:Frequency", f);
-                        self.wind_on = true;
-                    }
-                }
-            });
-            ui.label(RichText::new("Each generator's Wind > Weight scales how much it moves.").weak());
-            ui.separator();
-            let mut bones = self.doc.tree().b("TreeCraft:Wind:Bones");
-            if ui.checkbox(&mut bones, "Rig branches & trunk with bones").on_hover_text("On: export skeletal bones/joints to drive branch and trunk animation. Off: animate from mesh vertex attributes (vertex colors).").changed() {
-                self.set_tree_value("TreeCraft:Wind:Bones", bones as i32 as f32);
-            }
-            if bones {
-                let mut j = self.doc.tree().f("TreeCraft:Wind:Joints").max(1.0);
-                if ui.add(egui::Slider::new(&mut j, 1.0..=8.0).integer().text("Joints per branch")).changed() {
-                    self.set_tree_value("TreeCraft:Wind:Joints", j.round());
-                }
-                ui.label(RichText::new("Per-generator Physics ▸ Bones refines each node's chain.").weak());
-            }
-        });
+        egui::Window::new("Wind").open(&mut open).collapsible(false).show(ctx, |ui| self.wind_ui(ui, true));
         self.wind_win = open;
 
         let mut open = self.light_win;
-        egui::Window::new("Lighting").open(&mut open).collapsible(false).show(ctx, |ui| {
-            ui.add(egui::Slider::new(&mut self.light_yaw, -3.14..=3.14).text("Direction"));
-            ui.add(egui::Slider::new(&mut self.light_pitch, 0.05..=1.5).text("Height"));
-            ui.checkbox(&mut self.ao, "Ambient occlusion");
-            ui.checkbox(&mut self.shadow, "Ground shadow");
-        });
+        egui::Window::new("Lighting").open(&mut open).collapsible(false).show(ctx, |ui| self.light_ui(ui));
         self.light_win = open;
 
         let mut open = self.new_win;
@@ -3732,6 +4521,15 @@ fn apply_preset(g: &mut Gen, p: &str) {
         "Trunk:Split" => set(g, "Generation:Absolute:Number", 2.0, 0.0),
         "Trunk:Tall" => set(g, "Spine:Length:Absolute", 45.0, 5.0),
         "Tubes" => set(g, "Spine:Noise:Late:Amount", 0.0, 0.0),
+        "Urchin" => {
+            g.name = "Urchin".into();
+            g.set_mode(model::Mode::Urchin);
+            set(g, "Spine:Length:Absolute", 4.0, 0.5);
+            set(g, "Spine:Length:+ % of parent", 0.0, 0.0);
+            set(g, "Spine:Noise:Late:Amount", 0.0, 0.0);
+            set(g, "Spine:Shape:Gravity", 0.0, 0.0);
+            set(g, "Skin:Radius:Absolute", 0.15, 0.0);
+        }
         "Bifurcating" => g.set_mode(Mode::Bifurcation),
         "Big" => {
             set(g, "Spine:Length:+ % of parent", 0.6, 0.1);
@@ -3803,8 +4601,12 @@ impl eframe::App for TreeCraft {
             }
         }
 
+        self.sync_selection();
         let typing = ctx.egui_wants_keyboard_input();
         let in_dialog = self.editors.edit_mesh.is_some();
+        if !typing && !in_dialog && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+            self.select_all();
+        }
         let keys = ctx.input_mut(|i| {
             [
                 !in_dialog && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z),
@@ -3876,7 +4678,7 @@ impl eframe::App for TreeCraft {
             self.frame_tree();
         }
         if keys[11] {
-            self.renaming = self.selected.is_some();
+            self.renaming = self.selected.is_some() || self.selected_obj.is_some();
         }
 
         egui::Panel::top("menubar").frame(egui::Frame::new().fill(pal.header).inner_margin(egui::Margin::symmetric(8, 3))).show(ui, |ui| self.menu_bar(ui));
@@ -3884,7 +4686,7 @@ impl eframe::App for TreeCraft {
         let col = egui::Frame::new().fill(pal.gap).inner_margin(egui::Margin::same(4));
         if self.gen_open || self.props_open {
             let total = ui.available_height();
-            egui::Panel::left("leftcol").default_size(400.0).min_size(320.0).max_size(640.0).frame(col).show(ui, |ui| {
+            egui::Panel::left("leftcol").default_size(self.left_w).min_size(280.0).max_size(700.0).resizable(true).frame(col).show(ui, |ui| {
                 if self.gen_open && self.props_open {
                     egui::Panel::top("gendock").resizable(true).default_size(total * 0.27).min_size(150.0).frame(egui::Frame::new().inner_margin(egui::Margin { bottom: 4, ..Default::default() })).show(ui, |ui| self.generation_dock(ui));
                     egui::CentralPanel::no_frame().show(ui, |ui| self.properties_dock(ui));
@@ -4070,6 +4872,24 @@ fn prepare_external_data(doc: &mut Doc, path: &std::path::Path) {
     }
 }
 
+/// A simple shape glyph per force kind, for the per-generator Forces list.
+fn force_glyph(k: ObjKind) -> &'static str {
+    match k {
+        ObjKind::Direction => "➡",
+        ObjKind::Magnet => "🧲",
+        ObjKind::Gnarl => "〰",
+        ObjKind::Twist => "🌀",
+        ObjKind::Curl => "🌀",
+        ObjKind::Planar => "▭",
+        ObjKind::Return => "↩",
+        ObjKind::SeasonLight => "☀",
+        ObjKind::SeasonWind => "🍃",
+        ObjKind::GeoSphere => "⬤",
+        ObjKind::GeoBox => "⬛",
+        _ => "⬤",
+    }
+}
+
 fn read_tcraft(p: &std::path::Path) -> Result<Doc, String> {
     std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Doc>(&s).map_err(|e| e.to_string()))
 }
@@ -4077,6 +4897,12 @@ fn read_tcraft(p: &std::path::Path) -> Result<Doc, String> {
 /// Bring a loaded document up to date: give scene objects stable ids and keep the
 /// pre-per-node force behaviour (every force applied to any generator that allowed forces).
 fn migrate_doc(doc: &mut Doc) {
+    // Fronds from before Source existed keep the mesh they were given.
+    for g in doc.gens.iter_mut().filter(|g| g.kind.spec_base() == Kind::Frond) {
+        if !g.vals.contains_key("Material:Frond:Source") && g.mesh.is_some() {
+            g.set("Material:Frond:Source", 1.0);
+        }
+    }
     let objs = &doc.objects;
     let need = objs.iter().enumerate().any(|(i, o)| o.id == 0 || objs[..i].iter().any(|p| p.id == o.id));
     if !need {
@@ -4094,9 +4920,15 @@ fn migrate_doc(doc: &mut Doc) {
 }
 
 /// Preset files bundled into the build (project Presets folder). Used as the default opening file.
+/// The polished default trees, compiled into the binary so the web build (no filesystem) can open
+/// them too. On the desktop the live library file is read first; this is the fallback.
 fn embedded_preset(name: &str) -> Option<Doc> {
     let json = match name {
-        "Broadleaf" => include_str!("../../Presets/Broadleaf.tcraft"),
+        "Broadleaf" => include_str!("../library/startup/Broadleaf.tcraft"),
+        "Conifer" => include_str!("../library/startup/Conifer.tcraft"),
+        "Palm" => include_str!("../library/startup/Palm.tcraft"),
+        "Grass" => include_str!("../library/startup/Grass.tcraft"),
+        "Blank" => include_str!("../library/startup/Blank.tcraft"),
         _ => return None,
     };
     serde_json::from_str::<Doc>(json).ok()
@@ -4111,4 +4943,106 @@ fn open_folder(p: &std::path::Path) {
     let _ = std::process::Command::new("open").arg(p).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+}
+
+/// A folder as a short path (`./library`) relative to TreeCraft's own folder or the current one,
+/// so the person's own folders don't show in the window.
+fn short_path(p: &std::path::Path) -> String {
+    let bases = [std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())), std::env::current_dir().ok(), Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")))];
+    for b in bases.into_iter().flatten() {
+        if let Ok(r) = p.strip_prefix(&b) {
+            return format!("./{}", r.display()).replace(std::path::MAIN_SEPARATOR, "/");
+        }
+    }
+    format!(".../{}", p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
+/// Shortest distance from a point to a line through screen points.
+fn polyline_dist(pts: &[Pos2], at: Pos2) -> f32 {
+    pts.windows(2)
+        .map(|w| {
+            let (a, b) = (w[0], w[1]);
+            let ab = b - a;
+            let t = ((at - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+            (a + ab * t).distance(at)
+        })
+        .fold(f32::MAX, f32::min)
+}
+
+/// The gizmo axis whose line or ring is within grabbing distance of a point (the nearest).
+fn gizmo_line_hit(lines: &[(usize, Vec<Pos2>, Color32)], at: Pos2) -> Option<usize> {
+    lines.iter().map(|(i, pts, _)| (*i, polyline_dist(pts, at))).filter(|(_, d)| *d < 9.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0)
+}
+
+/// Soft, thick, see-through bands along the gizmo's lines and rings, showing where they can be
+/// grabbed; the one under the pointer (or being dragged) is brighter.
+fn gizmo_bands(p: &egui::Painter, lines: &[(usize, Vec<Pos2>, Color32)], hot: Option<usize>) {
+    for (i, pts, col) in lines {
+        let a = if hot == Some(*i) { 0.42 } else { 0.18 };
+        p.add(egui::Shape::line(pts.clone(), Stroke::new(14.0, col.gamma_multiply(a))));
+    }
+}
+
+/// Copy what changed on one generator (`old` -> `new`) onto another of the same kind: each
+/// changed value (its amount, variance or distribution on its own, so a peer keeps the parts
+/// that weren't touched), curve, text, material, mesh, colour and force switch.
+fn apply_edit(old: &Gen, new: &Gen, to: &mut Gen) {
+    let keys: std::collections::BTreeSet<&String> = old.vals.keys().chain(new.vals.keys()).collect();
+    for k in keys {
+        let (a, b) = (old.pv(k), new.pv(k));
+        if a == b {
+            continue;
+        }
+        let mut p = to.pv(k);
+        if a.v != b.v {
+            p.v = b.v;
+        }
+        if a.var != b.var {
+            p.var = b.var;
+        }
+        if a.gauss != b.gauss || a.dist != b.dist {
+            p.gauss = b.gauss;
+            p.dist = b.dist;
+        }
+        to.vals.insert(k.clone(), p);
+    }
+    for (k, c) in &new.curves {
+        if old.curves.get(k) != Some(c) {
+            to.curves.insert(k.clone(), c.clone());
+        }
+    }
+    for k in old.curves.keys().filter(|k| !new.curves.contains_key(*k)) {
+        to.curves.remove(k);
+    }
+    for (k, t) in &new.texts {
+        if old.texts.get(k) != Some(t) {
+            to.texts.insert(k.clone(), t.clone());
+        }
+    }
+    if old.material != new.material {
+        to.material = new.material;
+    }
+    if old.mat_set != new.mat_set {
+        to.mat_set = new.mat_set;
+    }
+    if old.mesh != new.mesh {
+        to.mesh = new.mesh;
+    }
+    if old.disp_map != new.disp_map {
+        to.disp_map = new.disp_map;
+    }
+    if old.color != new.color {
+        to.color = new.color;
+    }
+    if old.types != new.types {
+        to.types = new.types.clone();
+    }
+    for f in new.forces.iter().filter(|f| !old.forces.contains(f)) {
+        if !to.forces.contains(f) {
+            to.forces.push(*f);
+        }
+    }
+    for f in old.forces.iter().filter(|f| !new.forces.contains(f)) {
+        to.forces.retain(|x| x != f);
+    }
 }

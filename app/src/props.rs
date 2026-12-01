@@ -11,6 +11,14 @@ pub const PARENT_COL: Color32 = Color32::from_rgb(110, 200, 95);
 pub const PROFILE_COL: Color32 = Color32::from_rgb(90, 170, 235);
 const VAR_COL: Color32 = Color32::from_rgb(196, 92, 140);
 
+/// Where a new displacement asked for from a branch's Displacement dropdown should be wired:
+/// the branch's main map, or one of its extra layers.
+#[derive(Clone, Copy, PartialEq)]
+pub enum AddDisp {
+    Base,
+    Layer(usize),
+}
+
 #[derive(Default)]
 pub struct PropState {
     /// Selected tab per generator kind ("All" when None).
@@ -20,10 +28,17 @@ pub struct PropState {
     pub open_curve: Option<(u32, String, bool)>,
     /// Instance mode: leave out the Generation tab.
     pub hide_gen: bool,
+    /// A branch asked to add a new displacement from its Displacement dropdown.
+    pub add_disp: Option<AddDisp>,
+    /// Several generators are edited together: the settings whose values differ between them
+    /// (shown as "—"; setting one sets it on all).
+    pub mixed: std::collections::HashSet<String>,
 }
 
 pub struct Ctx<'a> {
     pub accent: Color32,
+    /// The UV area names of the generator's material (UV Mapping ▸ Tiling ▸ Area).
+    pub areas: &'a [String],
     pub materials: &'a [String],
     pub meshes: &'a [String],
     pub sets: &'a [String],
@@ -87,19 +102,33 @@ pub fn slider_field(ui: &mut egui::Ui, id: egui::Id, v: &mut f32, lo: f32, hi: f
         let fill = Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, h));
         p.rect_filled(fill, CornerRadius { nw: 5, sw: 5, ne: if frac > 0.98 { 5 } else { 0 }, se: if frac > 0.98 { 5 } else { 0 } }, accent.gamma_multiply(if hovered { 0.85 } else { 0.7 }));
     }
-    p.text(rect.center(), egui::Align2::CENTER_CENTER, fmt(*v, int), egui::FontId::proportional(13.0), Color32::from_gray(238));
+    let mixed = ui.ctx().data(|d| d.get_temp::<bool>(mixed_id())).unwrap_or(false);
+    p.text(rect.center(), egui::Align2::CENTER_CENTER, if mixed { "—".to_string() } else { fmt(*v, int) }, egui::FontId::proportional(13.0), Color32::from_gray(238));
+    // Limits that mean something stay (nothing below a 0 minimum, nothing past a share's 1);
+    // otherwise dragging carries on past the bar's ends.
+    let (min_v, max_v) = (if lo >= 0.0 { lo } else { f32::MIN }, if hi <= 1.0 { hi } else { f32::MAX });
+    // Step arrows at the ends: 1 for whole numbers, 0.1 (0.01 on small ranges) otherwise.
+    let step = if int { 1.0 } else if span <= 2.0 { 0.01 } else { 0.1 };
+    let arrow_w = 14.0;
+    if hovered && !mixed {
+        let col = Color32::from_gray(225);
+        for (x, d) in [(rect.left() + 7.0, -1.0f32), (rect.right() - 7.0, 1.0)] {
+            let c = Pos2::new(x, rect.center().y);
+            p.add(egui::Shape::convex_polygon(vec![c + Vec2::new(d * 3.5, 0.0), c + Vec2::new(-d * 2.5, -4.0), c + Vec2::new(-d * 2.5, 4.0)], col, Stroke::NONE));
+        }
+    }
     let mut changed = false;
     if resp.dragged() {
         let dx = resp.drag_delta().x;
         if dx != 0.0 {
             let fine = if ui.input(|i| i.modifiers.shift) { 0.1 } else { 1.0 };
             let mut nv = *v + dx * span / rect.width() * fine;
-            nv = nv.clamp(lo.min(*v), hi.max(*v));
+            nv = nv.clamp(min_v.min(*v), max_v.max(*v));
             if int {
                 // Integers accumulate sub-step drags.
                 let acc_id = id.with("acc");
                 let acc: f32 = ui.data(|d| d.get_temp(acc_id)).unwrap_or(*v);
-                let acc = (acc + dx * span / rect.width() * fine).clamp(lo.min(*v), hi.max(*v));
+                let acc = (acc + dx * span / rect.width() * fine).clamp(min_v.min(*v), max_v.max(*v));
                 ui.data_mut(|d| d.insert_temp(acc_id, acc));
                 nv = acc.round();
             }
@@ -111,8 +140,17 @@ pub fn slider_field(ui: &mut egui::Ui, id: egui::Id, v: &mut f32, lo: f32, hi: f
         ui.data_mut(|d| d.remove::<f32>(id.with("acc")));
     }
     if resp.clicked() {
-        ui.data_mut(|d| d.insert_temp(editing_id, fmt(*v, int)));
-        ui.memory_mut(|m| m.request_focus(editing_id));
+        let at = resp.interact_pointer_pos().map_or(rect.center().x, |p| p.x);
+        let dir = if at < rect.left() + arrow_w { -1.0 } else if at > rect.right() - arrow_w { 1.0 } else { 0.0 };
+        if dir != 0.0 {
+            // An arrow: one step down or up (rounded to the step, so values stay tidy).
+            let nv = (((*v + dir * step) / step).round() * step).clamp(min_v, max_v);
+            changed = nv != *v;
+            *v = nv;
+        } else {
+            ui.data_mut(|d| d.insert_temp(editing_id, fmt(*v, int)));
+            ui.memory_mut(|m| m.request_focus(editing_id));
+        }
     }
     resp.context_menu(|ui| {
         if ui.button(format!("Reset to default ({})", fmt(def, int))).clicked() {
@@ -128,7 +166,7 @@ pub fn slider_field(ui: &mut egui::Ui, id: egui::Id, v: &mut f32, lo: f32, hi: f
     changed
 }
 
-fn variance_button(ui: &mut egui::Ui, p: &mut Pv) -> bool {
+pub fn variance_button(ui: &mut egui::Ui, p: &mut Pv) -> bool {
     let has = p.var != 0.0;
     let label = if has { fmt(p.var, false) } else { "±".into() };
     let btn = egui::Button::new(RichText::new(label).size(11.5).color(if has { Color32::WHITE } else { Color32::from_gray(150) }))
@@ -178,22 +216,34 @@ fn label_cell(ui: &mut egui::Ui, w: f32, text: &str, row: &Row) {
 }
 
 /// One row. Returns (changed, curve the person clicked).
-fn row_ui(ui: &mut egui::Ui, g: &mut Gen, row: &Row, c: &Ctx) -> (bool, Option<bool>) {
+fn row_ui(ui: &mut egui::Ui, g: &mut Gen, row: &Row, c: &Ctx, st: &mut PropState) -> (bool, Option<bool>) {
     let mut changed = false;
     let mut open = None;
     let id = ui.make_persistent_id(("row", g.id, &row.key));
+    // The season list is too wide for the value column: its label, then the list below.
+    if row.kind == RowKind::Seasons {
+        ui.horizontal(|ui| {
+            let lw = (ui.available_width() * 0.42).clamp(64.0, 170.0);
+            label_cell(ui, lw, &row.label, row);
+        });
+        let w = ui.available_width();
+        return (seasons_ui(ui, g, w), None);
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let total = ui.available_width();
-        let label_w = (total * 0.42).clamp(96.0, 170.0);
+        let label_w = (total * 0.42).clamp(64.0, 170.0);
         label_cell(ui, label_w, &row.label, row);
         let extras = (if row.var { 40.0 } else { 0.0 }) + if row.parent { 22.0 } else { 0.0 } + if row.profile && row.kind != RowKind::Curve { 22.0 } else { 0.0 };
         // Extras plus the 4 px gap before each, so rows never push the panel wider.
-        let w = (ui.available_width() - extras - 14.0).max(50.0);
+        let w = (ui.available_width() - extras - 14.0).max(28.0);
         match &row.kind {
             RowKind::Num { int } => {
                 let mut p = g.pv(&row.key);
+                let mixed = st.mixed.contains(&row.key);
+                ui.ctx().data_mut(|d| d.insert_temp(mixed_id(), mixed));
                 changed |= slider_field(ui, id, &mut p.v, row.lo, row.hi, *int, row.def, c.accent, w);
+                ui.ctx().data_mut(|d| d.remove::<bool>(mixed_id()));
                 if row.var {
                     changed |= variance_button(ui, &mut p);
                 }
@@ -203,7 +253,7 @@ fn row_ui(ui: &mut egui::Ui, g: &mut Gen, row: &Row, c: &Ctx) -> (bool, Option<b
             }
             RowKind::Check => {
                 let mut b = g.b(&row.key);
-                if ui.add_sized([w.min(24.0), 22.0], egui::Checkbox::without_text(&mut b)).changed() {
+                if ui.add_sized([w.min(24.0), 22.0], egui::Checkbox::without_text(&mut b).indeterminate(st.mixed.contains(&row.key))).changed() {
                     g.set(&row.key, b as u8 as f32);
                     changed = true;
                 }
@@ -211,7 +261,8 @@ fn row_ui(ui: &mut egui::Ui, g: &mut Gen, row: &Row, c: &Ctx) -> (bool, Option<b
             }
             RowKind::Combo(opts) => {
                 let mut i = g.idx(&row.key).min(opts.len().saturating_sub(1));
-                egui::ComboBox::from_id_salt(id).width((w - 30.0).max(40.0)).selected_text(opts.get(i).cloned().unwrap_or_default()).show_ui(ui, |ui| {
+                let shown = if st.mixed.contains(&row.key) { "—".to_string() } else { opts.get(i).cloned().unwrap_or_default() };
+                egui::ComboBox::from_id_salt(id).truncate().width((w - 30.0).max(40.0)).selected_text(shown).show_ui(ui, |ui| {
                     for (k, o) in opts.iter().enumerate() {
                         if ui.selectable_value(&mut i, k, o).changed() {
                             changed = true;
@@ -224,7 +275,7 @@ fn row_ui(ui: &mut egui::Ui, g: &mut Gen, row: &Row, c: &Ctx) -> (bool, Option<b
             }
             RowKind::Mode => {
                 let mut m = g.mode();
-                egui::ComboBox::from_id_salt(id).width((w - 30.0).max(40.0)).selected_text(m.label()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt(id).truncate().width((w - 30.0).max(40.0)).selected_text(m.label()).show_ui(ui, |ui| {
                     for mm in Mode::ALL {
                         changed |= ui.selectable_value(&mut m, mm, mm.label()).changed();
                     }
@@ -234,15 +285,21 @@ fn row_ui(ui: &mut egui::Ui, g: &mut Gen, row: &Row, c: &Ctx) -> (bool, Option<b
                 }
             }
             RowKind::Mat | RowKind::Mesh => {
+                // A frond's Mesh is used only when its Source is Mesh.
+                let off = row.key == "Material:Frond:0:Mesh" && g.idx("Material:Frond:Source") != 1;
                 let (names, cur): (&[String], &mut Option<usize>) = if row.kind == RowKind::Mat { (c.materials, &mut g.material) } else { (c.meshes, &mut g.mesh) };
                 let none = if row.kind == RowKind::Mat { "Inherited" } else { "From material" };
                 let text = cur.and_then(|i| names.get(i).cloned()).unwrap_or_else(|| none.to_string());
-                egui::ComboBox::from_id_salt(id).width((w - 30.0).max(40.0)).selected_text(text).show_ui(ui, |ui| {
-                    changed |= ui.selectable_value(cur, None, none).changed();
-                    for (k, n) in names.iter().enumerate() {
-                        changed |= ui.selectable_value(cur, Some(k), n).changed();
-                    }
-                });
+                ui.add_enabled_ui(!off, |ui| {
+                    egui::ComboBox::from_id_salt(id).truncate().width((w - 30.0).max(40.0)).selected_text(text).show_ui(ui, |ui| {
+                        changed |= ui.selectable_value(cur, None, none).changed();
+                        for (k, n) in names.iter().enumerate() {
+                            changed |= ui.selectable_value(cur, Some(k), n).changed();
+                        }
+                    });
+                })
+                .response
+                .on_disabled_hover_text("Set Source to Mesh to pick a mesh here");
             }
             RowKind::Types => {
                 ui.vertical(|ui| {
@@ -263,7 +320,7 @@ fn row_ui(ui: &mut egui::Ui, g: &mut Gen, row: &Row, c: &Ctx) -> (bool, Option<b
                                 ui.horizontal(|ui| {
                                     ui.add_sized([58.0, 20.0], egui::Label::new(label));
                                     let text = cur.and_then(|i| names.get(i).cloned()).unwrap_or_else(|| none.to_string());
-                                    egui::ComboBox::from_id_salt(id.with((k, label))).width((w - 100.0).max(40.0)).selected_text(text).show_ui(ui, |ui| {
+                                    egui::ComboBox::from_id_salt(id.with((k, label))).truncate().width((w - 100.0).max(40.0)).selected_text(text).show_ui(ui, |ui| {
                                         changed |= ui.selectable_value(cur, None, none).changed();
                                         for (j, n) in names.iter().enumerate() {
                                             changed |= ui.selectable_value(cur, Some(j), n).changed();
@@ -294,65 +351,92 @@ fn row_ui(ui: &mut egui::Ui, g: &mut Gen, row: &Row, c: &Ctx) -> (bool, Option<b
                     });
                 });
             }
-            RowKind::DispMap => {
-                let text = g.disp_map.and_then(|i| c.displacements.get(i).cloned()).unwrap_or_else(|| "Noise".to_string());
-                egui::ComboBox::from_id_salt(id).width((w - 30.0).max(40.0)).selected_text(text).show_ui(ui, |ui| {
-                    changed |= ui.selectable_value(&mut g.disp_map, None, "Noise").changed();
-                    for (k, n) in c.displacements.iter().enumerate() {
-                        changed |= ui.selectable_value(&mut g.disp_map, Some(k), n).changed();
+            RowKind::UvArea => {
+                let mut i = g.f(&row.key).max(0.0) as usize;
+                let text = if i == 0 { "All".to_string() } else { c.areas.get(i - 1).cloned().unwrap_or_else(|| format!("Area {i}")) };
+                egui::ComboBox::from_id_salt(id).truncate().width((w - 30.0).max(40.0)).selected_text(text).show_ui(ui, |ui| {
+                    changed |= ui.selectable_value(&mut i, 0, "All").on_hover_text("Each branch takes one of the areas").changed();
+                    for (k, n) in c.areas.iter().enumerate() {
+                        changed |= ui.selectable_value(&mut i, k + 1, n).changed();
+                    }
+                    if c.areas.is_empty() {
+                        ui.label(RichText::new("The material has no UV areas yet (Materials ▸ UV Areas)").weak());
                     }
                 });
-                // Extra displacement layers: a list box; click one to edit its properties below.
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("Extra displacement layers").size(11.5).weak());
-                let mut sel = ui.data_mut(|d| d.get_temp::<usize>(id.with("dispsel")).unwrap_or(0));
-                egui::Frame::group(ui.style()).inner_margin(4.0).show(ui, |ui| {
-                    ui.set_min_width((w - 10.0).max(60.0));
-                    if g.disp_layers.is_empty() {
-                        ui.label(egui::RichText::new("None — press ➕ to add one").size(11.0).weak());
-                    }
-                    for li in 0..g.disp_layers.len() {
-                        let nm = g.disp_layers[li].map.and_then(|i| c.displacements.get(i).cloned()).unwrap_or_else(|| "Noise".to_string());
-                        if ui.selectable_label(sel == li, format!("Displacement {} — {nm}", li + 1)).clicked() {
-                            sel = li;
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("➕").on_hover_text("Add a displacement layer").clicked() {
-                        g.disp_layers.push(crate::model::DispLayer::default());
-                        sel = g.disp_layers.len() - 1;
-                        changed = true;
-                    }
-                    if ui.add_enabled(!g.disp_layers.is_empty(), egui::Button::new("➖")).on_hover_text("Remove the selected layer").clicked() && sel < g.disp_layers.len() {
-                        g.disp_layers.remove(sel);
-                        sel = sel.saturating_sub(1);
-                        changed = true;
-                    }
-                });
-                if let Some(layer) = g.disp_layers.get_mut(sel) {
-                    let lt = layer.map.and_then(|i| c.displacements.get(i).cloned()).unwrap_or_else(|| "Noise".to_string());
-                    ui.horizontal(|ui| {
-                        ui.label("Map");
-                        egui::ComboBox::from_id_salt(id.with("displayermap")).width((w - 80.0).max(40.0)).selected_text(lt).show_ui(ui, |ui| {
-                            changed |= ui.selectable_value(&mut layer.map, None, "Noise").changed();
-                            for (k, n) in c.displacements.iter().enumerate() {
-                                changed |= ui.selectable_value(&mut layer.map, Some(k), n).changed();
-                            }
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Amount");
-                        changed |= ui.add(egui::DragValue::new(&mut layer.amount).speed(0.01).range(-5.0..=5.0)).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("U scale");
-                        changed |= ui.add(egui::DragValue::new(&mut layer.u_scale).speed(0.02).range(0.01..=20.0)).changed();
-                        ui.label("V scale");
-                        changed |= ui.add(egui::DragValue::new(&mut layer.v_scale).speed(0.02).range(0.01..=20.0)).changed();
-                    });
+                if changed {
+                    g.set(&row.key, i as f32);
                 }
-                ui.data_mut(|d| d.insert_temp(id.with("dispsel"), sel));
+            }
+            RowKind::DispMap => {
+                ui.vertical(|ui| {
+                    ui.set_width(w);
+                    let text = g.disp_map.and_then(|i| c.displacements.get(i).cloned()).unwrap_or_else(|| "Noise".to_string());
+                    egui::ComboBox::from_id_salt(id).truncate().width((w - 10.0).max(40.0)).selected_text(text).show_ui(ui, |ui| {
+                        changed |= ui.selectable_value(&mut g.disp_map, None, "Noise").changed();
+                        for (k, n) in c.displacements.iter().enumerate() {
+                            changed |= ui.selectable_value(&mut g.disp_map, Some(k), n).changed();
+                        }
+                        ui.separator();
+                        if ui.selectable_label(false, "➕ Add displacement").clicked() {
+                            st.add_disp = Some(AddDisp::Base);
+                        }
+                    });
+                    // Extra displacement layers: a list box; click one to edit its properties below.
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Extra displacement layers").size(11.5).weak());
+                    let mut sel = ui.data_mut(|d| d.get_temp::<usize>(id.with("dispsel")).unwrap_or(0));
+                    egui::Frame::group(ui.style()).inner_margin(4.0).show(ui, |ui| {
+                        ui.set_width((w - 12.0).max(60.0));
+                        if g.disp_layers.is_empty() {
+                            ui.label(egui::RichText::new("None. Press + to add one.").size(11.0).weak());
+                        }
+                        for li in 0..g.disp_layers.len() {
+                            let nm = g.disp_layers[li].map.and_then(|i| c.displacements.get(i).cloned()).unwrap_or_else(|| "Noise".to_string());
+                            if ui.selectable_label(sel == li, format!("Displacement {} - {nm}", li + 1)).clicked() {
+                                sel = li;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("➕").on_hover_text("Add a displacement layer").clicked() {
+                            g.disp_layers.push(crate::model::DispLayer::default());
+                            sel = g.disp_layers.len() - 1;
+                            changed = true;
+                        }
+                        if ui.add_enabled(!g.disp_layers.is_empty(), egui::Button::new("➖")).on_hover_text("Remove the selected layer").clicked() && sel < g.disp_layers.len() {
+                            g.disp_layers.remove(sel);
+                            sel = sel.saturating_sub(1);
+                            changed = true;
+                        }
+                    });
+                    if let Some(layer) = g.disp_layers.get_mut(sel) {
+                        let lt = layer.map.and_then(|i| c.displacements.get(i).cloned()).unwrap_or_else(|| "Noise".to_string());
+                        ui.horizontal(|ui| {
+                            ui.add_sized([58.0, 20.0], egui::Label::new("Map"));
+                            egui::ComboBox::from_id_salt(id.with("displayermap")).truncate().width((w - 72.0).max(40.0)).selected_text(lt).show_ui(ui, |ui| {
+                                changed |= ui.selectable_value(&mut layer.map, None, "Noise").changed();
+                                for (k, n) in c.displacements.iter().enumerate() {
+                                    changed |= ui.selectable_value(&mut layer.map, Some(k), n).changed();
+                                }
+                                ui.separator();
+                                if ui.selectable_label(false, "➕ Add displacement").clicked() {
+                                    st.add_disp = Some(AddDisp::Layer(sel));
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([58.0, 20.0], egui::Label::new("Amount"));
+                            changed |= ui.add(egui::DragValue::new(&mut layer.amount).speed(0.01).range(-5.0..=5.0)).changed();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([58.0, 20.0], egui::Label::new("U scale"));
+                            changed |= ui.add(egui::DragValue::new(&mut layer.u_scale).speed(0.02).range(0.01..=20.0)).changed();
+                            ui.label("V");
+                            changed |= ui.add(egui::DragValue::new(&mut layer.v_scale).speed(0.02).range(0.01..=20.0)).changed();
+                        });
+                    }
+                    ui.data_mut(|d| d.insert_temp(id.with("dispsel"), sel));
+                });
             }
             RowKind::Seasons => {
                 changed |= seasons_ui(ui, g, w);
@@ -368,8 +452,12 @@ fn row_ui(ui: &mut egui::Ui, g: &mut Gen, row: &Row, c: &Ctx) -> (bool, Option<b
                 }
             }
             RowKind::Text => {
-                let t = g.texts.entry(row.key.clone()).or_default();
-                changed |= ui.add_sized([w, 22.0], egui::TextEdit::singleline(t)).changed();
+                // Only stored once typed in, so looking at an empty field changes nothing.
+                let mut t = g.texts.get(&row.key).cloned().unwrap_or_default();
+                if ui.add_sized([w, 22.0], egui::TextEdit::singleline(&mut t)).changed() {
+                    g.texts.insert(row.key.clone(), t);
+                    changed = true;
+                }
             }
             RowKind::Curve => {
                 let profile = !row.parent;
@@ -406,6 +494,83 @@ fn row_ui(ui: &mut egui::Ui, g: &mut Gen, row: &Row, c: &Ctx) -> (bool, Option<b
         }
     });
     (changed, open)
+}
+
+/// Branch ▸ Forces: one scene force as a settings row. The label column holds an on/off check and
+/// the force's name (click the name to edit the force); then its amount for this generator
+/// (`Forces:Force:<id>:Amount`, 1 = full strength) with variance and a profile curve.
+/// Returns (changed, name clicked).
+pub fn force_row(ui: &mut egui::Ui, g: &mut Gen, st: &mut PropState, fid: u32, label: &str, accent: Color32) -> (bool, bool) {
+    let key = format!("Forces:Force:{fid}:Amount");
+    let (mut changed, mut pick) = (false, false);
+    if !row_visible(ui, label) {
+        return (false, false);
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let label_w = (ui.available_width() * 0.42).clamp(64.0, 170.0);
+        let (cell, _) = ui.allocate_exact_size(Vec2::new(label_w, 22.0), Sense::hover());
+        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        cui.add_space(4.0);
+        let name = cui.add(egui::Label::new(RichText::new(label).size(13.0).color(Color32::from_gray(214))).truncate().sense(Sense::click()));
+        if name.on_hover_text("Click to select this force and edit it").clicked() {
+            pick = true;
+        }
+        let mut on = g.forces.contains(&fid);
+        if cui.add(egui::Checkbox::without_text(&mut on)).on_hover_text("Bend this generator with this force").changed() {
+            if on {
+                g.forces.push(fid);
+            } else {
+                g.forces.retain(|x| *x != fid);
+            }
+            changed = true;
+        }
+        let w = (ui.available_width() - 40.0 - 22.0 - 14.0).max(28.0);
+        let mut p = g.vals.get(&key).copied().unwrap_or(crate::model::pv(1.0, 0.0));
+        ui.add_enabled_ui(on, |ui| {
+            let mut c = slider_field(ui, ui.make_persistent_id(("force_amt", g.id, fid)), &mut p.v, 0.0, 2.0, false, 1.0, accent, w);
+            c |= variance_button(ui, &mut p);
+            if c {
+                g.vals.insert(key.clone(), p);
+                changed = true;
+            }
+            let cv = g.curve(&key, true).unwrap_or_else(|| Curve::flat(1.0));
+            let edited = !cv.is_flat_one();
+            if curve::swatch(ui, &cv, PROFILE_COL, edited).on_hover_text("Profile curve: how strongly this force acts from the base (left) to the tip (right)").clicked() {
+                st.open_curve = Some((g.id, key.clone(), true));
+            }
+        });
+    });
+    (changed, pick)
+}
+
+/// A collapsing settings category, styled like the spec panels. For hand-built panels
+/// (instance transform, scene objects) so they match the generator settings.
+/// While searching, a category whose title matches shows all its rows.
+pub fn category(ui: &mut egui::Ui, id: egui::Id, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let f: String = ui.ctx().data(|d| d.get_temp(filter_id())).unwrap_or_default();
+    let m = !f.is_empty() && title.to_lowercase().contains(&f);
+    ui.ctx().data_mut(|d| d.insert_temp(cat_match_id(), m));
+    panel(ui, id, title, add);
+    ui.ctx().data_mut(|d| d.remove::<bool>(cat_match_id()));
+}
+
+/// A labeled settings row: a right-aligned label in the standard column, control on the right.
+pub fn label_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    if !label.is_empty() && !row_visible(ui, label) {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let total = ui.available_width();
+        let w = (total * 0.42).clamp(64.0, 170.0);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+        let col = Color32::from_gray(214);
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), col));
+        let pos = Pos2::new(r.right() - 8.0 - galley.size().x.min(w - 8.0), r.center().y - galley.size().y / 2.0);
+        ui.painter_at(r).galley(pos, galley, col);
+        add(ui);
+    });
 }
 
 fn panel(ui: &mut egui::Ui, id: egui::Id, title: &str, add: impl FnOnce(&mut egui::Ui)) {
@@ -520,7 +685,7 @@ fn sections(ui: &mut egui::Ui, g: &mut Gen, tab_list: &[&spec::Tab], st: &mut Pr
                             });
                         }
                         Item::Row(r) => {
-                            let (ch, open) = row_ui(ui, g, r, c);
+                            let (ch, open) = row_ui(ui, g, r, c, st);
                             changed |= ch;
                             if let Some(profile) = open {
                                 st.open_curve = Some((g.id, r.key.clone(), profile));
@@ -572,12 +737,12 @@ fn seasons_ui(ui: &mut egui::Ui, g: &mut Gen, w: f32) -> bool {
                     if ui.add_enabled(i + 1 < n, egui::Button::new("⬇").small()).on_hover_text("Later in the year").clicked() {
                         swap = Some((i, i + 1));
                     }
-                    changed |= ui.add(egui::TextEdit::singleline(&mut s.name).desired_width((ui.available_width() - 30.0).max(40.0))).changed();
+                    changed |= ui.add(egui::TextEdit::singleline(&mut s.name).desired_width((ui.available_width() - 44.0).max(30.0))).changed();
                     if ui.add_enabled(n > 1, egui::Button::new("✖").small()).on_hover_text("Remove this season").clicked() {
                         remove = Some(i);
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     ui.label("Length");
                     changed |= ui.add(egui::DragValue::new(&mut s.len).speed(0.005).range(0.01..=1.0)).on_hover_text("Its share of the year").changed();
@@ -655,7 +820,7 @@ fn leaf_types(ui: &mut egui::Ui, g: &mut Gen, c: &Ctx) -> bool {
                     x => format!("▦ {}", c.sets.get(x - 1 - nm).cloned().unwrap_or_default()),
                 };
                 let before = code;
-                egui::ComboBox::from_id_salt(id.with("mat")).width(w - 28.0).selected_text(text).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt(id.with("mat")).truncate().width(w - 28.0).selected_text(text).show_ui(ui, |ui| {
                     ui.selectable_value(&mut code, 0, "None");
                     for (j, nmx) in c.materials.iter().enumerate() {
                         ui.selectable_value(&mut code, 1 + j, nmx);
@@ -680,7 +845,7 @@ fn leaf_types(ui: &mut egui::Ui, g: &mut Gen, c: &Ctx) -> bool {
                 ui.horizontal(|ui| {
                     ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new(label).color(Color32::from_gray(200))));
                     let text = cur.and_then(|i| names.get(i).cloned()).unwrap_or_else(|| none.to_string());
-                    egui::ComboBox::from_id_salt(id.with(label)).width(w - 28.0).selected_text(text).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt(id.with(label)).truncate().width(w - 28.0).selected_text(text).show_ui(ui, |ui| {
                         changed |= ui.selectable_value(cur, None, none).changed();
                         for (j, nm) in names.iter().enumerate() {
                             changed |= ui.selectable_value(cur, Some(j), nm).changed();
@@ -718,8 +883,175 @@ fn leaf_types(ui: &mut egui::Ui, g: &mut Gen, c: &Ctx) -> bool {
     changed
 }
 
+/// One square icon tab of the vertical tab strip (☰ draws three bars). True when clicked.
+pub fn tab_button(ui: &mut egui::Ui, icon: &str, name: &str, sel: bool, accent: Color32) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(32.0, 32.0), Sense::click());
+    let p = ui.painter();
+    let fill = if sel { accent } else if resp.hovered() { Color32::from_gray(70) } else { Color32::from_gray(52) };
+    p.rect_filled(r, CornerRadius::same(6), fill);
+    if icon == "☰" {
+        for k in -1..=1 {
+            let y = r.center().y + k as f32 * 5.0;
+            p.line_segment([Pos2::new(r.center().x - 7.0, y), Pos2::new(r.center().x + 7.0, y)], Stroke::new(2.0, Color32::WHITE));
+        }
+    } else {
+        p.text(r.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(16.0), Color32::WHITE);
+    }
+    resp.on_hover_text(name).clicked()
+}
+
+/// A hand-built property area laid out like a generator's: the vertical icon tabs on the left
+/// (`tabs`: icon and name; `sel` picks one), the tab's title, then `body(ui, tab)` in a scroll
+/// area. Used for scene objects and the nothing-selected view.
+pub fn tabbed(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, accent: Color32, tabs: &[(&str, &str)], sel: &mut usize, filter: &mut String, body: impl FnOnce(&mut egui::Ui, usize, &str)) {
+    *sel = (*sel).min(tabs.len().saturating_sub(1));
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(34.0);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            for (k, (icon, name)) in tabs.iter().enumerate() {
+                if tab_button(ui, icon, name, *sel == k, accent) {
+                    *sel = k;
+                }
+            }
+        });
+        ui.vertical(|ui| {
+            let searching = !filter.trim().is_empty();
+            title_row(ui, if searching { "Search results" } else { tabs.get(*sel).map_or("", |t| t.1) }, filter);
+            let f = filter.trim().to_lowercase();
+            let tab = if searching { 0 } else { *sel };
+            ui.ctx().data_mut(|d| d.insert_temp(filter_id(), f.clone()));
+            egui::ScrollArea::vertical().id_salt(id).max_width(ui.available_width()).auto_shrink([false, false]).show(ui, |ui| body(ui, tab, &f));
+            ui.ctx().data_mut(|d| d.remove::<String>(filter_id()));
+        });
+    });
+}
+
+/// The title of the shown tab and the settings search box, the same on every properties panel.
+fn title_row(ui: &mut egui::Ui, title: &str, filter: &mut String) {
+    ui.horizontal(|ui| {
+        ui.set_height(24.0);
+        ui.add(egui::Label::new(RichText::new(title).size(15.0).strong()).truncate());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(egui::TextEdit::singleline(filter).hint_text("🔍 Search settings").desired_width((ui.available_width() - 8.0).clamp(60.0, 200.0)));
+        });
+    });
+    ui.add_space(4.0);
+}
+
+fn mixed_id() -> egui::Id {
+    egui::Id::new("tc_prop_mixed")
+}
+fn filter_id() -> egui::Id {
+    egui::Id::new("tc_prop_filter")
+}
+fn cat_match_id() -> egui::Id {
+    egui::Id::new("tc_prop_cat_match")
+}
+
+/// Whether a hand-built row with this label shows under the current search.
+fn row_visible(ui: &egui::Ui, label: &str) -> bool {
+    let f: String = ui.ctx().data(|d| d.get_temp(filter_id())).unwrap_or_default();
+    f.is_empty() || ui.ctx().data(|d| d.get_temp::<bool>(cat_match_id())).unwrap_or(false) || label.to_lowercase().contains(&f)
+}
+
+/// A checkbox setting row: label in the standard column, the box on the right.
+pub fn check_row(ui: &mut egui::Ui, label: &str, v: &mut bool, tip: &str) -> bool {
+    let mut ch = false;
+    label_row(ui, label, |ui| {
+        let r = ui.add(egui::Checkbox::without_text(v));
+        ch = if tip.is_empty() { r.changed() } else { r.on_hover_text(tip).changed() };
+    });
+    ch
+}
+
+/// A generator's settings panels without its tab strip: one tab by name, or all of them (the
+/// Tree's settings inside the nothing-selected view).
+pub fn tab_sections(ui: &mut egui::Ui, g: &mut Gen, tab: Option<&str>, st: &mut PropState, c: &Ctx) -> bool {
+    let tabs: Vec<&spec::Tab> = spec::tabs(g.kind).iter().filter(|t| tab.is_none_or(|n| t.name == n)).collect();
+    sections(ui, g, &tabs, st, c)
+}
+
+/// A number row like the generator settings: label, filled slider field (drag, click to type,
+/// right-click to reset to `def`).
+pub fn num_row(ui: &mut egui::Ui, id: egui::Id, label: &str, v: &mut f32, lo: f32, hi: f32, def: f32, accent: Color32) -> bool {
+    let mut ch = false;
+    label_row(ui, label, |ui| {
+        let w = (ui.available_width() - 6.0).max(28.0);
+        ch = slider_field(ui, id, v, lo, hi, false, def, accent, w);
+    });
+    ch
+}
+
+/// Three values in one row (X, Y, Z): the label, then the long bar split into three filled
+/// slider fields. `deg` shows radians as degrees.
+pub fn vec3_row(ui: &mut egui::Ui, id: egui::Id, label: &str, v: &mut [f32; 3], lo: f32, hi: f32, def: f32, accent: Color32, deg: bool) -> bool {
+    let mut ch = false;
+    label_row(ui, label, |ui| {
+        let gap = ui.spacing().item_spacing.x;
+        let w = ((ui.available_width() - 6.0 - 2.0 * gap) / 3.0).max(24.0);
+        for (k, x) in v.iter_mut().enumerate() {
+            let mut shown = if deg { x.to_degrees() } else { *x };
+            let (l, h, d) = if deg { (lo.to_degrees(), hi.to_degrees(), def.to_degrees()) } else { (lo, hi, def) };
+            if slider_field(ui, id.with(k), &mut shown, l, h, false, d, accent, w) {
+                *x = if deg { shown.to_radians() } else { shown };
+                ch = true;
+            }
+        }
+    });
+    ch
+}
+
+/// A square gizmo button with a drawn line icon: 'Q' quick dots, 'W' move (four arrows),
+/// 'E' rotate (a turning arc), 'R' scale (a two-way diagonal arrow).
+pub fn gizmo_button(ui: &mut egui::Ui, kind: char, selected: bool, accent: Color32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(30.0, 22.0), Sense::click());
+    let p = ui.painter();
+    let fill = if selected { accent } else if resp.hovered() { Color32::from_gray(80) } else { Color32::from_gray(62) };
+    p.rect_filled(r, CornerRadius::same(4), fill);
+    let c = r.center();
+    let st = Stroke::new(1.6, Color32::WHITE);
+    let head = |p: &egui::Painter, tip: Pos2, dir: Vec2| {
+        let d = dir.normalized() * 3.5;
+        let n = Vec2::new(-d.y, d.x);
+        p.line_segment([tip, tip - d + n], st);
+        p.line_segment([tip, tip - d - n], st);
+    };
+    match kind {
+        'W' => {
+            for d in [Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0)] {
+                let tip = c + d * 7.5;
+                p.line_segment([c, tip], st);
+                head(p, tip, d);
+            }
+        }
+        'E' => {
+            let pts: Vec<Pos2> = (0..=20).map(|i| {
+                let a = 0.6 + i as f32 / 20.0 * 4.6;
+                c + Vec2::new(a.cos(), a.sin()) * 6.5
+            }).collect();
+            let end = *pts.last().unwrap();
+            let before = pts[pts.len() - 2];
+            p.add(egui::Shape::line(pts, st));
+            head(p, end, end - before);
+        }
+        'R' => {
+            let (a, b) = (c + Vec2::new(-6.5, 6.5), c + Vec2::new(6.5, -6.5));
+            p.line_segment([a, b], st);
+            head(p, b, b - a);
+            head(p, a, a - b);
+        }
+        _ => {
+            for k in -1..=1 {
+                p.circle_filled(c + Vec2::new(k as f32 * 6.0, 0.0), 2.2, Color32::WHITE);
+            }
+        }
+    }
+    resp
+}
+
 /// The whole properties area for a generator: tab strip, title, search, panels.
-pub fn show(ui: &mut egui::Ui, g: &mut Gen, st: &mut PropState, c: &Ctx) -> bool {
+pub fn show(ui: &mut egui::Ui, g: &mut Gen, st: &mut PropState, c: &Ctx, pre: impl FnOnce(&mut egui::Ui), post: impl FnOnce(&mut egui::Ui, &mut Gen, &mut PropState) -> bool) -> bool {
     // Instance mode shows every tab but Generation.
     let tabs: Vec<&spec::Tab> = spec::tabs(g.kind).iter().filter(|t| !(st.hide_gen && t.name == "Gen")).collect();
     let slot = g.kind.spec_base() as usize;
@@ -729,21 +1061,7 @@ pub fn show(ui: &mut egui::Ui, g: &mut Gen, st: &mut PropState, c: &Ctx) -> bool
         ui.vertical(|ui| {
             ui.set_width(34.0);
             ui.spacing_mut().item_spacing.y = 3.0;
-            let tab_btn = |ui: &mut egui::Ui, icon: &str, name: &'static str, sel: bool| -> bool {
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(32.0, 32.0), Sense::click());
-                let p = ui.painter();
-                let fill = if sel { c.accent } else if resp.hovered() { Color32::from_gray(70) } else { Color32::from_gray(52) };
-                p.rect_filled(r, CornerRadius::same(6), fill);
-                if icon == "☰" {
-                    for k in -1..=1 {
-                        let y = r.center().y + k as f32 * 5.0;
-                        p.line_segment([Pos2::new(r.center().x - 7.0, y), Pos2::new(r.center().x + 7.0, y)], Stroke::new(2.0, Color32::WHITE));
-                    }
-                } else {
-                    p.text(r.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(16.0), Color32::WHITE);
-                }
-                resp.on_hover_text(name).clicked()
-            };
+            let tab_btn = |ui: &mut egui::Ui, icon: &str, name: &'static str, sel: bool| tab_button(ui, icon, name, sel, c.accent);
             if tabs.len() > 1 && tab_btn(ui, "☰", "All", st.tab[slot].is_none()) {
                 st.tab[slot] = None;
             }
@@ -763,15 +1081,16 @@ pub fn show(ui: &mut egui::Ui, g: &mut Gen, st: &mut PropState, c: &Ctx) -> bool
                 }
             };
             let title = if !st.filter.trim().is_empty() { "Search results" } else { st.tab[slot].filter(|_| tabs.len() > 1).unwrap_or(if tabs.len() == 1 { tabs[0].name } else { "All" }) };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(15.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("🔍 Search settings").desired_width((ui.available_width() - 8.0).clamp(80.0, 200.0)));
-                });
-            });
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().id_salt(("props_scroll", g.kind as u8)).auto_shrink([false, false]).show(ui, |ui| {
+            title_row(ui, title, &mut st.filter);
+            // The post block (per-generator Forces list) only shows with the Forces section:
+            // the Forces tab, the All view, a single-tab kind, or while searching.
+            let show_post = !st.filter.trim().is_empty() || st.tab[slot].is_none() || st.tab[slot] == Some("Forces") || tabs.len() == 1;
+            egui::ScrollArea::vertical().id_salt(("props_scroll", g.kind as u8)).max_width(ui.available_width()).auto_shrink([false, false]).show(ui, |ui| {
+                pre(ui);
                 changed |= sections(ui, g, &current, st, c);
+                if show_post {
+                    changed |= post(ui, g, st);
+                }
             });
         });
     });

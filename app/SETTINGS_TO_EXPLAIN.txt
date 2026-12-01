@@ -29,11 +29,11 @@ counts (Length/Radial "+ Relative" units), displacement and flare strengths, lea
 Twist/Sky influence/Puffiness, frond Fold/Curl/Gravity, Season droop/curl/fold, Dynamic LOD.
 
 === Tree node ===
-- Tree > Shape > Unify child orientations    [Shape:Unify child orientations]
-- Tree > Geometry > Branches/Caps    [Geometry:Branches/Caps]
-- Tree > Geometry > Leaves/Fronds/Meshes    [Geometry:Leaves/Fronds/Meshes]
-- Tree > Export > User data    [Export:User data]
-- Tree > Vertex Color > Vertex colors    [Compute Flags:Vertex colors]
+- Global > Shape > Unify child orientations    [Shape:Unify child orientations]
+- Export > Geometry > Branches/Caps    [Geometry:Branches/Caps]
+- Export > Geometry > Leaves/Fronds/Meshes    [Geometry:Leaves/Fronds/Meshes]
+- Export > Export > User data    [Export:User data]
+- Export > Vertex Color > Vertex colors    [Compute Flags:Vertex colors]
 
 === Branch generator ===
 - Gen > Generation > Classic > Orientation > Alignment    [Generation:Orientation:Alignment]
@@ -59,7 +59,6 @@ Twist/Sky influence/Puffiness, frond Fold/Curl/Gravity, Season droop/curl/fold, 
 - Skin > Skin > Radius > Clamp > Smooth    [Skin:Smooth]
 - Skin > Skin > Welding > Keep failed    [Skin:Welding:Keep failed]
 - Skin > Skin > Welding > Force ray casts    [Skin:Welding:Force ray casts]
-- Skin > Skin > Welding > Spread > Lower scale    [Skin:Welding:Spread:Lower scale]
 - Skin > Skin > Welding > Blend > Texture    [Skin:Welding:Blend:Texture]
 - Skin > Skin > Welding > Blend > Texture scale    [Skin:Welding:Blend:Texture scale]
 - Skin > Skin > Welding > Blend > Contrast    [Skin:Welding:Blend:Contrast]
@@ -77,16 +76,9 @@ Twist/Sky influence/Puffiness, frond Fold/Curl/Gravity, Season droop/curl/fold, 
 - Skin > Extensions > Skin > Normal smooth    [Extensions:Skin:Normal smooth]
 - Skin > Extensions > Skin > Displacement scale    [Extensions:Skin:Displacement scale]
 - UV > UV Mapping > Style    [UV Mapping:Style]
-- UV > UV Mapping > U > Absolute    [UV Mapping:U:Absolute]
 - UV > UV Mapping > U > + Relative    [UV Mapping:U:+ Relative]
-- UV > UV Mapping > U > Offset    [UV Mapping:U:Offset]
-- UV > UV Mapping > V > Style    [UV Mapping:V:Style]
-- UV > UV Mapping > V > Anchor    [UV Mapping:V:Anchor]
-- UV > UV Mapping > V > Scale    [UV Mapping:V:Scale]
 - UV > UV Mapping > V > Skew correction    [UV Mapping:V:Skew correction]
 - UV > UV Mapping > V > Pinch    [UV Mapping:V:Pinch]
-- UV > UV Mapping > V > Offset    [UV Mapping:V:Offset]
-- UV > UV Mapping > Tiling > Style    [UV Mapping:Tiling:Style]
 - UV > UV Mapping > Tiling > Optimize segments    [UV Mapping:Tiling:Optimize segments]
 - UV > UV Mapping > Tiling > V tolerance    [UV Mapping:Tiling:V tolerance]
 - Material > Materials > Extension > Material    [Materials:Extension:Material]

@@ -2,7 +2,7 @@
 
 **A procedural tree modeler - design trees node by node, in real time.**
 
-TreeCraft is a standalone desktop tree modeler: a node graph drives generators (trunk, branches, leaves, fronds, roots), a CPU renderer shows the result as you edit, and the whole tree rebuilds live. Inspired by SpeedTree, built to be fast, approachable, and fully under your control.
+TreeCraft is a standalone desktop tree modeler: a node graph drives generators (trunk, branches, leaves, fronds, roots), a CPU renderer shows the result as you edit, and the whole tree rebuilds live. Built to be fast, approachable, and fully under your control.
 
 ![TreeCraft](docs/assets/hero.jpg)
 

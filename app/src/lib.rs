@@ -46,13 +46,20 @@ pub fn start(canvas_id: &str) {
         .and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok())
         .expect("the canvas element to exist");
 
+    // Open a specific preset from the URL, e.g. try.html?t=Conifer. Whitelisted.
+    let template = web_sys::window()
+        .and_then(|w| w.location().search().ok())
+        .and_then(|s| s.trim_start_matches('?').split('&').find_map(|kv| kv.strip_prefix("t=").map(|v| v.to_string())))
+        .filter(|t| matches!(t.as_str(), "Broadleaf" | "Conifer" | "Palm" | "Grass" | "Blank"))
+        .unwrap_or_else(|| "Broadleaf".to_string());
+
     let web_options = eframe::WebOptions::default();
     wasm_bindgen_futures::spawn_local(async move {
         eframe::WebRunner::new()
             .start(
                 canvas,
                 web_options,
-                Box::new(|cc| Ok(Box::new(app::TreeCraft::new(cc, None, "Broadleaf")))),
+                Box::new(move |cc| Ok(Box::new(app::TreeCraft::new(cc, None, &template)))),
             )
             .await
             .expect("failed to start eframe");

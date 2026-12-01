@@ -63,7 +63,11 @@ pub struct MatLook {
 }
 
 pub struct Shading {
+    /// Black triangle edges drawn over the picture.
     pub wireframe: bool,
+    /// 0 Material (materials and pictures), 1 Solid (flat colours), 2 AO (white, cutouts and
+    /// occlusion), 3 Normal (normals as colours).
+    pub mode: u8,
     pub show_leaves: bool,
     pub grid: bool,
     pub selected: Option<u32>,
@@ -77,14 +81,21 @@ pub struct Shading {
     pub ao: bool,
     pub ground: bool,
     pub shadow: bool,
+    /// Viewport background: 0 sky and ground, 1 grey studio, 2 dark studio.
+    pub backdrop: u8,
     pub show_branches: bool,
     /// Per material: how its leaves look (sides, season, back colour).
     pub mats: Vec<MatLook>,
     /// Instance mode: the picked instance is highlighted instead of the whole generator.
     pub sel_inst: Option<u64>,
+    /// Every picked instance (Instance mode) and every picked generator, all highlighted.
+    pub sel_insts: Vec<u64>,
+    pub sel_gens: Vec<u32>,
     /// Leaf/frond picture atlas (pixels) and the uv cell per material.
     pub atlas: Option<std::sync::Arc<image::RgbaImage>>,
     pub cells: Vec<Option<[f32; 4]>>,
+    /// Per material: its UV areas' corners (bottom-left, bottom-right, top-right, top-left).
+    pub areas: Vec<Vec<[[f32; 2]; 4]>>,
 }
 
 // The viewport: blue sky fading to haze, beige ground (estimated from screenshots).
@@ -204,9 +215,15 @@ pub fn draw(painter: &egui::Painter, rect: Rect, cam: &Camera, mesh: &TreeMesh, 
     } else {
         (pr.c.y - h.dot(up) / h.dot(fwd) * pr.f).clamp(rect.top(), rect.bottom())
     };
-    gradient(painter, Rect::from_min_max(rect.min, Pos2::new(rect.right(), horizon)), SKY_TOP, SKY_HAZE);
+    let g = Color32::from_gray;
+    let (top, haze, far, near) = match sh.backdrop {
+        1 => (g(112), g(138), g(122), g(100)),
+        2 => (g(34), g(52), g(46), g(32)),
+        _ => (SKY_TOP, SKY_HAZE, GROUND_FAR, GROUND_NEAR),
+    };
+    gradient(painter, Rect::from_min_max(rect.min, Pos2::new(rect.right(), horizon)), top, haze);
     if horizon < rect.bottom() {
-        gradient(painter, Rect::from_min_max(Pos2::new(rect.left(), horizon), rect.max), GROUND_FAR, GROUND_NEAR);
+        gradient(painter, Rect::from_min_max(Pos2::new(rect.left(), horizon), rect.max), far, near);
     }
     if sh.grid && sh.ground {
         draw_grid(painter, &pr, mesh);
@@ -246,19 +263,19 @@ pub fn draw(painter: &egui::Painter, rect: Rect, cam: &Camera, mesh: &TreeMesh, 
         let p = v.p + wind_offset(v, sh.time, sh.wind, sh.wind_freq, sh.ref_len);
         screen.push(pr.project(p));
         let look = if v.two_sided && v.mat > 0 { sh.mats.get(v.mat as usize - 1).copied() } else { None };
-        let mut c = Color32::from_rgb(v.c[0], v.c[1], v.c[2]);
-        if v.two_sided && sh.season > 0.0 && look.is_none_or(|l| l.season) {
+        let mut c = if sh.mode == 2 { Color32::from_gray(235) } else { Color32::from_rgb(v.c[0], v.c[1], v.c[2]) };
+        if sh.mode != 2 && v.two_sided && sh.season > 0.0 && look.is_none_or(|l| l.season) {
             c = mix(c, AUTUMN, sh.season * 0.8);
         }
         let picked = match sh.sel_inst {
-            Some(k) => v.inst == k,
-            None => sh.selected == Some(v.gen),
+            Some(k) => v.inst == k || sh.sel_insts.contains(&v.inst),
+            None => sh.selected == Some(v.gen) || sh.sel_gens.contains(&v.gen),
         };
         if picked {
             c = mix(c, sh.highlight, 0.4);
         }
         // Cheap occlusion: lower and inner parts sit in more shade.
-        let k = if sh.ao { 0.55 + 0.45 * ((v.p.y - mesh.min.y) / height).clamp(0.0, 1.0) } else { 1.0 };
+        let k = if sh.ao || sh.mode == 2 { 0.55 + 0.45 * ((v.p.y - mesh.min.y) / height).clamp(0.0, 1.0) } else { 1.0 };
         albedo.push([lin[c.r() as usize] * k, lin[c.g() as usize] * k, lin[c.b() as usize] * k]);
         cols.push(c);
     }
@@ -276,7 +293,7 @@ pub fn draw(painter: &egui::Painter, rect: Rect, cam: &Camera, mesh: &TreeMesh, 
         // material, leaves and fronds show both sides and bark only its outside.
         let tv = &mesh.v[t[0] as usize];
         let both = if tv.mat > 0 { sh.mats.get(tv.mat as usize - 1).map_or(two, |l| !l.one_sided) } else { two };
-        if !both && !sh.wireframe {
+        if !both {
             let away = if two {
                 // Leaves: by their normal (their winding isn't kept in one direction).
                 let n = (tv.n + mesh.v[t[1] as usize].n + mesh.v[t[2] as usize].n).norm();
@@ -296,19 +313,18 @@ pub fn draw(painter: &egui::Painter, rect: Rect, cam: &Camera, mesh: &TreeMesh, 
     }
     order.sort_unstable_by(|x, y| y.0.total_cmp(&x.0));
 
+    let tris: Vec<u32> = order.iter().map(|o| o.1).collect();
+    raster(painter, rect, mesh, sh, &screen, &albedo, &tris, light, -fwd);
+    // Wireframe: black edges over the shading (nearest triangles first, capped for speed).
     if sh.wireframe {
-        let stroke = egui::Stroke::new(0.6, Color32::from_rgba_unmultiplied(220, 235, 210, 90));
+        let stroke = egui::Stroke::new(0.6, Color32::from_black_alpha(150));
         for &(_, i) in order.iter().rev().take(60_000) {
             let t = mesh.tris[i as usize];
             let p = |k: usize| screen[t[k] as usize].unwrap().0;
-            let col = cols[t[0] as usize];
-            painter.add(egui::Shape::line(vec![p(0), p(1), p(2), p(0)], egui::Stroke::new(stroke.width, col)));
+            painter.add(egui::Shape::line(vec![p(0), p(1), p(2), p(0)], stroke));
         }
-        return;
     }
-
-    let tris: Vec<u32> = order.iter().map(|o| o.1).collect();
-    raster(painter, rect, mesh, sh, &screen, &albedo, &tris, light, -fwd);
+    let _ = &cols;
 }
 
 /// Everything the tree picture depends on, hashed.
@@ -328,7 +344,7 @@ fn picture_key(cam: &Camera, rect: Rect, ppp: f32, mesh: &TreeMesh, sh: &Shading
         }
         (m.one_sided, m.season, m.back, m.sss).hash(&mut h);
     }
-    (mesh.version, cam.ortho, sh.wireframe, sh.show_leaves, sh.show_branches, sh.selected, sh.sel_inst, sh.ao, sh.highlight.to_array()).hash(&mut h);
+    (mesh.version, cam.ortho, sh.wireframe, sh.mode, sh.show_leaves, sh.show_branches, sh.selected, sh.sel_inst, &sh.sel_insts, &sh.sel_gens, sh.ao, sh.highlight.to_array()).hash(&mut h);
     sh.atlas.as_ref().map(|a| std::sync::Arc::as_ptr(a) as usize).hash(&mut h);
     sh.cells.len().hash(&mut h);
     h.finish()
@@ -351,6 +367,13 @@ fn to_srgb(x: f32) -> u8 {
     let c = t.clamp(0.0, 1.0);
     let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
     (s * 255.0 + 0.5) as u8
+}
+
+/// A point of a UV area (corners bottom-left, bottom-right, top-right, top-left) at (u, v) in 0..1.
+pub fn area_point(q: &[[f32; 2]; 4], u: f32, v: f32) -> (f32, f32) {
+    let lo = [q[0][0] + (q[1][0] - q[0][0]) * u, q[0][1] + (q[1][1] - q[0][1]) * u];
+    let hi = [q[3][0] + (q[2][0] - q[3][0]) * u, q[3][1] + (q[2][1] - q[3][1]) * u];
+    (lo[0] + (hi[0] - lo[0]) * v, lo[1] + (hi[1] - lo[1]) * v)
 }
 
 /// One projected vertex in raster pixels: position, 1/depth, linear albedo, normal, uv.
@@ -440,6 +463,7 @@ fn raster(painter: &egui::Painter, rect: Rect, mesh: &TreeMesh, sh: &Shading, sc
                     // Per triangle: its material's look and picture cell (in atlas pixels).
                     let tv = &mesh.v[t[0] as usize];
                     let leaf = tv.two_sided;
+                    let quad = if tv.area > 0 && tv.mat > 0 { sh.areas.get(tv.mat as usize - 1).and_then(|a| a.get(tv.area as usize - 1)).copied() } else { None };
                     let look = if tv.mat > 0 { sh.mats.get(tv.mat as usize - 1).copied() } else { None };
                     let cell = match (atlas, tv.mat) {
                         (Some(at), m) if m > 0 => sh.cells.get(m as usize - 1).copied().flatten().map(|c| [c[0] * at.width() as f32, c[1] * at.height() as f32, c[2] * at.width() as f32, c[3] * at.height() as f32]),
@@ -476,6 +500,9 @@ fn raster(painter: &egui::Painter, rect: Rect, mesh: &TreeMesh, sh: &Shading, sc
                                     (u, v) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
                                 } else {
                                     (u, v) = (u.rem_euclid(1.0), v.rem_euclid(1.0));
+                                    if let Some(q) = quad {
+                                        (u, v) = area_point(&q, u, v);
+                                    }
                                 }
                                 // Card space has y up; pictures have y down.
                                 let tx = ((cl[0] + (cl[2] - cl[0]) * u) as u32).min(at.width() - 1);
@@ -484,8 +511,11 @@ fn raster(painter: &egui::Painter, rect: Rect, mesh: &TreeMesh, sh: &Shading, sc
                                 if leaf && (p[3] as f32 * op) < 128.0 {
                                     continue;
                                 }
-                                for k in 0..3 {
-                                    alb[k] *= lin[p[k] as usize] * (255.0 / 235.0);
+                                // Material mode takes the picture's colour; Solid and AO keep only its cutout.
+                                if sh.mode == 0 {
+                                    for k in 0..3 {
+                                        alb[k] *= lin[p[k] as usize] * (255.0 / 235.0);
+                                    }
                                 }
                             }
                             let mut n = (a.n * w0 + b.n * w1 + c.n * w2).norm();
@@ -494,6 +524,12 @@ fn raster(painter: &egui::Painter, rect: Rect, mesh: &TreeMesh, sh: &Shading, sc
                                 if let Some(bc) = back_col {
                                     alb = bc;
                                 }
+                            }
+                            if sh.mode == 3 {
+                                // Normal mode: the surface direction as a colour.
+                                dc[i] = iz;
+                                pc[i] = Color32::from_rgb(((n.x * 0.5 + 0.5) * 255.0) as u8, ((n.y * 0.5 + 0.5) * 255.0) as u8, ((n.z * 0.5 + 0.5) * 255.0) as u8);
+                                continue;
                             }
                             let col = shade(alb, n, light, view, rough, metal, ao, leaf, one_sided && leaf, sss);
                             dc[i] = iz;

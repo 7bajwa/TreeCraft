@@ -29,6 +29,8 @@ pub struct Vtx {
     pub uv: [f32; 2],
     /// Material index + 1 (0 = none).
     pub mat: u16,
+    /// The material's UV area its uvs repeat inside, + 1 (0 = the whole picture).
+    pub area: u16,
 }
 
 #[derive(Default)]
@@ -81,11 +83,15 @@ struct Inst {
     /// A second arm that this branch forks into (Spine ▸ Bifurcation). Skinned alongside the main
     /// arm; it grows no children of its own.
     fork: Option<Box<Inst>>,
+    /// Where it sits between First and Last on its parent, then where its parent sits on the
+    /// grandparent, and so on (parent curves can read any of these levels).
+    anc: [f32; 4],
 }
 
 impl Inst {
     fn root(roll: f32) -> Inst {
         Inst {
+            anc: [0.5; 4],
             key: 0,
             pts: vec![V3::default(), V3::UP * 1e-3],
             side: vec![v3(roll.cos(), 0.0, roll.sin()); 2],
@@ -114,6 +120,19 @@ impl Inst {
             }
         }
         (best.0, best.1)
+    }
+    /// The spine's direction at the segment nearest p.
+    fn tangent_near(&self, p: V3) -> V3 {
+        let mut best = (V3::UP, f32::MAX);
+        for w in self.pts.windows(2) {
+            let ab = w[1] - w[0];
+            let t = ((p - w[0]).dot(ab) / ab.dot(ab).max(1e-12)).clamp(0.0, 1.0);
+            let d = (p - (w[0] + ab * t)).len();
+            if d < best.1 && ab.len() > 1e-9 {
+                best = (ab.norm(), d);
+            }
+        }
+        best.0
     }
     /// Point, tangent, side, radius and flex at t in [0, 1] along the spine.
     fn at(&self, t: f32) -> (V3, V3, V3, f32, f32) {
@@ -144,9 +163,11 @@ fn p3(a: [f32; 3]) -> V3 {
 
 /// Bend a growing direction by the scene's forces (`start` is the branch's first direction,
 /// `season` 0 summer .. 1 autumn). Strengths and fall-offs are estimated (MECHANICS.md).
-pub fn apply_forces(objs: &[SceneObj], allowed: &[u32], pos: V3, d: V3, k: f32, start: V3, season: f32) -> V3 {
+/// `allowed`: the forces this generator uses, each with its amount (Forces ▸ the force's row).
+pub fn apply_forces(objs: &[SceneObj], allowed: &[(u32, f32)], pos: V3, d: V3, k: f32, start: V3, season: f32) -> V3 {
     let mut d = d;
-    for o in objs.iter().filter(|o| o.on && allowed.contains(&o.id)) {
+    for (o, amt) in objs.iter().filter(|o| o.on).filter_map(|o| allowed.iter().find(|a| a.0 == o.id).map(|a| (o, a.1))) {
+        let k = k * amt;
         let c = p3(o.pos);
         let to = c - pos;
         let reach = o.radius.max(1e-3);
@@ -191,6 +212,11 @@ pub fn apply_forces(objs: &[SceneObj], allowed: &[u32], pos: V3, d: V3, k: f32, 
 }
 
 /// An instance's own Move/Rotate/Scale (Instance mode), about its base and in its own axes.
+/// The instance key of a generator's di-th hand-drawn branch.
+pub fn drawn_key(gen: u32, di: usize) -> u64 {
+    hash(0xd7a3 ^ ((gen as u64) << 20), di as u64) | 1
+}
+
 fn inst_transform(pts: &mut [V3], side: &mut V3, dir: V3, e: &InstEdit) {
     let base = pts[0];
     let k = if e.scale > 0.0 { e.scale } else { 1.0 };
@@ -256,6 +282,8 @@ struct Ev<'a> {
     rng: Rng,
     /// Instance mode: values added for this one instance.
     add: Option<&'a BTreeMap<String, f32>>,
+    /// Where the parent sits on the grandparent, and up (a parent curve's Level picks one).
+    up: [f32; 4],
 }
 
 impl Ev<'_> {
@@ -279,7 +307,9 @@ impl Ev<'_> {
         (p.v + p.var * r) * self.par(key) + self.add.and_then(|a| a.get(key)).copied().unwrap_or(0.0)
     }
     fn par(&self, key: &str) -> f32 {
-        self.g.curve(key, false).map_or(1.0, |c| c.eval(self.trel))
+        // Level 0 reads the node's place on its parent; level n reads where the ancestor n
+        // levels up sits on its own parent.
+        self.g.curve(key, false).map_or(1.0, |c| c.eval(if c.level == 0 { self.trel } else { self.up[(c.level as usize - 1).min(3)] }))
     }
     fn f(&self, key: &str) -> f32 {
         self.g.f(key) + self.add.and_then(|a| a.get(key)).copied().unwrap_or(0.0)
@@ -302,11 +332,13 @@ struct Spot {
     ext: bool,
     /// For extensions: how far the tip leans off the parent's line (share of a half turn).
     fork: f32,
+    /// Urchin: where the spike starts from the ball's centre, and the way it points.
+    urchin: Option<(V3, V3)>,
 }
 
 fn spot(t: f32, around: f32, first: f32, last: f32) -> Spot {
     let trel = if (last - first).abs() > 1e-6 { ((t - first) / (last - first)).clamp(0.0, 1.0) } else { 0.5 };
-    Spot { t, around, trel, ext: false, fork: 0.0 }
+    Spot { t, around, trel, ext: false, fork: 0.0, urchin: None }
 }
 
 /// Spread n children around the parent the way Absolute/Proportional do: 1/n turn
@@ -318,18 +350,23 @@ fn scatter(g: &Gen, grp: &str, n: usize, first: f32, last: f32, rng: &mut Rng, o
     let arounds: Vec<f32> = (0..n).map(|i| (i as f32 / n as f32 + 0.5 * jumble * rng.s()) * sweep).collect();
     let (lo, hi) = arounds.iter().fold((f32::MAX, f32::MIN), |(l, h), &a| (l.min(a), h.max(a)));
     for a in arounds {
-        out.push(spot(first + (last - first) * rng.f(), a - (lo + hi) * 0.5 + turn, first, last));
+        // A quarter turn so they come out level, like the other modes.
+        out.push(spot(first + (last - first) * rng.f(), a - (lo + hi) * 0.5 + turn + 0.25, first, last));
     }
 }
 
 /// Where children sit on a parent.
 fn placements(g: &Gen, parent: &Inst, parent_max: f32, rng: &mut Rng) -> Vec<Spot> {
-    let mut ev = Ev { g, trel: 0.5, rng: rng.clone(), add: None };
+    let mut ev = Ev { g, trel: 0.5, rng: rng.clone(), add: None, up: parent.anc };
     let first = ev.val("Generation:First").clamp(0.0, 1.0);
     let last = ev.val("Generation:Last").clamp(0.0, 1.0);
     *rng = ev.rng.clone();
     let (first, last) = (first.min(last), last.max(first));
-    let roll = rng.f();
+    // The old random start turn is still drawn so the rest of the random numbers stay put, but
+    // children start lined up on every parent, a quarter turn from the parent's top so they
+    // come out level (sideways) rather than straight up; Rotation and the Roll settings turn them.
+    let _ = rng.f();
+    let roll = 0.25;
     let mut out = Vec::new();
     let len = parent.len.max(1e-3);
     let ratio = if parent_max > 0.0 { (len / parent_max).min(1.0) } else { 1.0 };
@@ -353,10 +390,40 @@ fn placements(g: &Gen, parent: &Inst, parent_max: f32, rng: &mut Rng) -> Vec<Spo
                 out.push(spot(first + (last - first) * rng.f(), rng.f(), first, last));
             }
         }
+        Mode::Urchin => {
+            // Count spikes spread evenly over a ball (a Fibonacci sphere) at First on the parent,
+            // its pole along the parent; Height stretches or flattens it.
+            let n = pv("Generation:Urchin:Count", rng).trunc().max(0.0) as usize;
+            let (radius, height) = (g.f("Generation:Urchin:Radius").max(0.0), g.f("Generation:Urchin:Height").max(0.01));
+            // Spikes cover the ball from Start (0, the bottom) to End (1, the top); each one's place
+            // between them is what green curves read (left Start, right End).
+            let (u0, u1) = (g.f("Generation:Urchin:Start").clamp(0.0, 1.0), g.f("Generation:Urchin:End").clamp(0.0, 1.0));
+            let (u0, u1) = (u0.min(u1), u1.max(u0));
+            let rad_curve = g.curve("Generation:Urchin:Radius", false);
+            let (_, tan, side, _, _) = parent.at(first);
+            let bin = tan.cross(side).norm();
+            let golden = PI * (3.0 - 5.0f32.sqrt());
+            for i in 0..n {
+                let share = (i as f32 + 0.5) / n as f32;
+                // Even steps in height are even steps in area on a sphere.
+                let y = 2.0 * (u0 + (u1 - u0) * share) - 1.0;
+                let r = (1.0 - y * y).max(0.0).sqrt();
+                let a = i as f32 * golden;
+                let (x, z) = (r * a.cos(), r * a.sin());
+                let rad = radius * rad_curve.as_ref().map_or(1.0, |c| c.eval(share));
+                let off = (side * x + tan * (y * height) + bin * z) * rad;
+                // The ellipsoid's outward normal, so spikes stand square to its surface.
+                let dir = (side * x + tan * (y / height) + bin * z).norm();
+                let mut sp = spot(first, a / TAU, first, last);
+                sp.trel = share;
+                sp.urchin = Some((off, dir));
+                out.push(sp);
+            }
+        }
         Mode::Parent => {
             let n = (pv("Generation:Parent:Absolute", rng) + pv("Generation:Parent:+ Relative", rng) * ratio).round().max(0.0) as usize;
             for i in 0..n {
-                out.push(Spot { t: 0.0, around: i as f32 / n.max(1) as f32, trel: 0.0, ext: false, fork: 0.0 });
+                out.push(Spot { t: 0.0, around: i as f32 / n.max(1) as f32, trel: 0.0, ext: false, fork: 0.0, urchin: None });
             }
         }
         Mode::AbsoluteSteps | Mode::ProportionalSteps => {
@@ -383,8 +450,13 @@ fn placements(g: &Gen, parent: &Inst, parent_max: f32, rng: &mut Rng) -> Vec<Spo
                 } else {
                     spread * 0.5 * rng.s() / steps.max(1) as f32 * 2.0
                 };
-                let tu = (u + jit).clamp(0.0, 1.0);
-                for a in arounds {
+                // Spread also fans the step's nodes out along the parent, evenly away from each
+                // other within the step's share of First..Last.
+                let window = spread / steps.max(1) as f32;
+                let count = arounds.len().max(1) as f32;
+                for (i, a) in arounds.into_iter().enumerate() {
+                    let fan = if count > 1.0 { window * ((i as f32 + 0.5) / count - 0.5) } else { 0.0 };
+                    let tu = (u + jit + fan).clamp(0.0, 1.0);
                     out.push(spot(first + (last - first) * tu, a - (lo + hi) * 0.5 + turn + st as f32 * step_roll + roll, first, last));
                 }
             }
@@ -431,7 +503,7 @@ fn placements(g: &Gen, parent: &Inst, parent_max: f32, rng: &mut Rng) -> Vec<Spo
             let mut t = last;
             let (mut node, mut spiral) = (0u32, 0.0);
             while t >= first - 1e-4 && node < limit {
-                let mut ev = Ev { g, trel: spot(t, 0.0, first, last).trel, rng: rng.clone(), add: None };
+                let mut ev = Ev { g, trel: spot(t, 0.0, first, last).trel, rng: rng.clone(), add: None, up: parent.anc };
                 let freq = ev.val("Generation:Interval:Frequency");
                 let n = ev.val("Generation:Interval:Count").trunc().max(0.0) as usize;
                 *rng = ev.rng;
@@ -443,7 +515,9 @@ fn placements(g: &Gen, parent: &Inst, parent_max: f32, rng: &mut Rng) -> Vec<Spo
                     let around = if n >= 3 { 1.0 / n as f32 } else { 0.5 };
                     let bal = if balance && node % 2 == 1 { 0.5 / n as f32 } else { 0.0 };
                     for i in 0..n {
-                        let tc = (t + spread * step * 0.5 * rng.s()).clamp(0.0, 1.0);
+                        // Spread fans the group's nodes evenly toward the next group, with a little jitter.
+                        let fan = if n > 1 { (i as f32 + 0.5) / n as f32 - 0.5 } else { 0.0 };
+                        let tc = (t + spread * step * (fan + 0.15 * rng.s())).clamp(0.0, 1.0);
                         out.push(spot(tc, roll + i as f32 * around * sweep + spiral + bal, first, last));
                     }
                 }
@@ -561,6 +635,8 @@ struct Builder<'a> {
     cutouts: HashMap<usize, (Vec<[f32; 2]>, Vec<[usize; 3]>)>,
     /// Generation ▸ Knockout: the nodes each generator kept so far.
     crowd: HashMap<u32, Crowd>,
+    /// Generation ▸ Boundaries ▸ Clip: where each generator's kept instances start.
+    clip_crowd: HashMap<u32, Crowd>,
 }
 
 /// Points kept so far, in a grid of cells about as wide as the knockout distance, so a crowded
@@ -629,6 +705,7 @@ fn build_with(doc: &Doc, max_len: HashMap<u32, f32>, lod: f32) -> (TreeMesh, Has
         seen_len: HashMap::new(),
         cutouts: HashMap::new(),
         crowd: HashMap::new(),
+        clip_crowd: HashMap::new(),
     };
     let s = doc.size_scalar();
     for g in doc.children(doc.root()) {
@@ -691,7 +768,8 @@ impl Builder<'_> {
     }
 
     fn grow(&mut self, parent_id: u32, parent: &Inst, is_root: bool) {
-        let kids: Vec<&Gen> = self.doc.children(parent_id).collect();
+        // A node whose wire was deleted in the graph isn't grown (nor anything under it).
+        let kids: Vec<&Gen> = self.doc.children(parent_id).filter(|g| !g.detached).collect();
         for g in kids {
             let mut rng = Rng::new(hash(g.seed as u64, parent.phase.to_bits() as u64 ^ (parent.pts.len() as u64) << 20));
             let parent_max = self.max_len.get(&parent_id).copied().unwrap_or(0.0);
@@ -706,11 +784,28 @@ impl Builder<'_> {
                             self.mesh.truncated = true;
                             return;
                         }
-                        let mut nrng = Rng::new(hash(rng.next_u64(), k as u64));
+                        let nrng = Rng::new(hash(rng.next_u64(), k as u64));
                         let key = hash(parent.key ^ ((g.id as u64) << 40) ^ 0x5eed, k as u64) | 1;
-                        if g.replaced.contains(&key) {
-                            continue;
+                        // This spot's instance, then its copies (and copies of copies): each copy
+                        // grows from the same spot with the same random numbers, so it is the
+                        // same branch until its own move, turn and scale change it.
+                        let mut todo: Vec<u64> = vec![];
+                        if !g.replaced.contains(&key) {
+                            todo.push(key);
                         }
+                        let mut srcs = vec![key];
+                        while let Some(src) = srcs.pop() {
+                            for &(sk, ck) in &g.copies {
+                                if sk == src && ck != src {
+                                    if !g.replaced.contains(&ck) {
+                                        todo.push(ck);
+                                    }
+                                    srcs.push(ck);
+                                }
+                            }
+                        }
+                        for key in todo {
+                        let mut nrng = nrng.clone();
                         let Some(inst) = self.branch(g, parent, is_root, s, &mut nrng, key) else { continue };
                         self.note_inst(g, parent, &inst);
                         if !s.ext {
@@ -718,7 +813,7 @@ impl Builder<'_> {
                             *seen = seen.max(inst.len);
                         }
                         self.mesh.branches += 1;
-                        let visible = !g.hidden && g.idx("Skin:Type") != 3 && Ev { g, trel: s.trel, rng: nrng.clone(), add: None }.val("Skin:Visibility") >= 0.5;
+                        let visible = !g.hidden && g.idx("Skin:Type") != 3 && Ev { g, trel: s.trel, rng: nrng.clone(), add: None, up: parent.anc }.val("Skin:Visibility") >= 0.5;
                         if visible {
                             self.skin(g, &inst, (!is_root && !s.ext).then_some(parent), &mut nrng);
                             if let Some(fk) = &inst.fork {
@@ -726,10 +821,11 @@ impl Builder<'_> {
                             }
                         }
                         self.grow(g.id, &inst, false);
+                        }
                     }
                     // Hand-drawn splines on this parent.
                     for (di, d) in g.drawn.iter().enumerate().filter(|(_, d)| d.parent == parent.key) {
-                        let key = hash(0xd7a3 ^ ((g.id as u64) << 20), di as u64) | 1;
+                        let key = drawn_key(g.id, di);
                         let mut nrng = Rng::new(key);
                         let Some(inst) = self.drawn_branch(g, parent, d, key, &mut nrng) else { continue };
                         self.note_inst(g, parent, &inst);
@@ -773,21 +869,17 @@ impl Builder<'_> {
         }
     }
 
-    /// Shared generation settings: Position, Rotation, Clip, Pruning curve, Extend parent.
+    /// Shared generation settings: Position, Rotation, Pruning curve, Extend parent.
     fn common(&self, g: &Gen, parent: &Inst, is_root: bool, spots: &mut Vec<Spot>, rng: &mut Rng) {
-        let (first, last) = (g.f("Generation:First"), g.f("Generation:Last"));
-        let (lo, hi) = (first.min(last), last.max(first));
-        let clip = g.f("Generation:Shared:Boundaries:Clip");
+        let rot_curve = g.curve("Generation:Shared:Rotation", false);
         let pos = g.pv("Generation:Shared:Position");
         let rot = g.pv("Generation:Shared:Rotation");
         let pruning = g.curve("Generation:Pruning", false);
         let shift = pos.v + pos.var * rng.s();
         spots.retain_mut(|s| {
             s.t += shift + pos.var * rng.s() * 0.25;
-            s.around += rot.v + rot.var * rng.s();
-            if !is_root && (s.t < lo - clip || s.t > hi + clip) {
-                return false;
-            }
+            // The green curve scales the turn by where the node sits on its parent.
+            s.around += (rot.v + rot.var * rng.s()) * rot_curve.as_ref().map_or(1.0, |c| c.eval(s.trel));
             s.t = s.t.clamp(0.0, 1.0);
             pruning.as_ref().is_none_or(|c| c.eval(s.trel) >= 0.5)
         });
@@ -814,7 +906,7 @@ impl Builder<'_> {
                 for i in 0..n {
                     let t = if ext == 7 { 0.0 } else { 1.0 };
                     let fork = if n > 1 { 0.12 } else { 0.0 };
-                    spots.push(Spot { t, around: base + i as f32 / n.max(1) as f32, trel: 1.0, ext: true, fork });
+                    spots.push(Spot { t, around: base + i as f32 / n.max(1) as f32, trel: 1.0, ext: true, fork, urchin: None });
                 }
             }
         }
@@ -823,7 +915,7 @@ impl Builder<'_> {
     fn branch(&mut self, g: &Gen, parent: &Inst, is_root: bool, s: Spot, rng: &mut Rng, key: u64) -> Option<Inst> {
         let tree = self.doc.tree();
         let edit = g.inst.get(&key);
-        let mut ev = Ev { g, trel: s.trel, rng: rng.clone(), add: edit.map(|e| &e.add) };
+        let mut ev = Ev { g, trel: s.trel, rng: rng.clone(), add: edit.map(|e| &e.add), up: parent.anc };
         if ev.rng.f() < ev.val("Spine:Prune:General") {
             return None;
         }
@@ -849,6 +941,12 @@ impl Builder<'_> {
         }
         if rmax > 0.0 {
             r0 = r0.min(rmax);
+        }
+        let fork = g.mode() == Mode::Bifurcation && !s.ext && !is_root && pr > 0.0;
+        if fork {
+            // A fork: the arm starts as thick as the parent where it splits, so the two blend
+            // into one Y (welding lays its base onto the parent's surface).
+            r0 = r0.max(pr * 0.9).min(pr);
         }
         r0 = r0.max(0.0005);
         let mut len = ev.val("Spine:Length:Absolute") * size + ev.val("Spine:Length:+ % of parent") * parent.len + ev.val("Spine:Length:+ % of radius") * r0;
@@ -876,8 +974,9 @@ impl Builder<'_> {
         let start_angle = if s.ext {
             s.fork
         } else if is_root {
-            // Trunks: raw value so 0.5 stands dead upright (parent-curve scaling would tilt it).
-            g.f("Spine:Orientation:Start angle").clamp(0.0, 1.0)
+            // Trunks: the raw value so 0.5 stands dead upright, unless its green curve was drawn:
+            // then it spreads the trunks' angles along First..Last.
+            if g.curves.contains_key("Spine:Orientation:Start angle|p") { ev.val("Spine:Orientation:Start angle") } else { g.f("Spine:Orientation:Start angle") }.clamp(0.0, 1.0)
         } else {
             ev.val("Spine:Orientation:Start angle").clamp(0.0, 1.0)
         };
@@ -902,13 +1001,33 @@ impl Builder<'_> {
             let rr = tree.f("Shape:Radius") * self.doc.size_scalar() * t;
             p += v3(radial.x, 0.0, radial.z).norm() * rr;
         }
-        if g.b("Spine:Orientation:Weld start") && !is_root {
+        if g.b("Spine:Orientation:Weld start") && !is_root && !fork {
             p += radial * pr;
         }
+        // Fold: children on the two sides of the parent tilt as mirror images (V or A).
+        let fold = ev.val("Spine:Orientation:Fold");
+        if fold != 0.0 && !is_root && !s.ext {
+            let sgn = if s.around.rem_euclid(1.0) < 0.5 { 1.0 } else { -1.0 };
+            dir = dir.rotate(ptan, fold * sgn * PI * 0.5).norm();
+        }
+        // Urchin: the spike starts on the ball and points out of it.
+        if let Some((off, d)) = s.urchin {
+            p = parent.at(s.t).0 + off;
+            dir = d;
+        }
         p += -dir * ev.val("Generation:Sink");
+        // Clip: an instance starting closer than Clip to one already kept is pruned.
+        let clip = ev.f("Generation:Shared:Boundaries:Clip") * self.doc.size_scalar();
+        if clip > 0.0 && self.clip_crowd.entry(g.id).or_default().crowded(p, clip) {
+            return None;
+        }
 
         // Frame: alignment turns the branch's top toward the sky, then Roll spins it.
-        let mut side = dir.perp().rotate(dir, ev.rng.f() * TAU);
+        // Each child's own frame starts lined up with its parent's spine (the old random roll is
+        // still drawn so the other random numbers don't move).
+        let _ = ev.rng.f();
+        let along_parent = ptan - dir * dir.dot(ptan);
+        let mut side = if !is_root && along_parent.len() > 1e-3 { along_parent.norm() } else { dir.perp() };
         let gen_align = match g.mode() {
             Mode::Interval => g.b("Generation:Interval:Align"),
             Mode::Phyllotaxy => g.b("Generation:Phyllotaxy:Arrangement:Align"),
@@ -928,8 +1047,16 @@ impl Builder<'_> {
             side = -side;
         }
 
-        // Spine shaping at Accuracy steps.
-        let n = (g.f("Segments:Accuracy").round() as usize).clamp(4, 400);
+        // Spine shaping: as many points as the branch has length segments (Segments ▸ Length).
+        let scalar = ev.val("Segments:Scalar");
+        let lod_l = g.curve("Dynamic LOD:Length segments", true).map_or(1.0, |c| c.eval(self.lod));
+        let lbasis = match g.idx("Segments:Length:Relative basis") {
+            0 => len,
+            1 => len / r0 * 0.25,
+            _ => parent.lsegs as f32,
+        };
+        let lsegs = ((ev.val("Segments:Length:Absolute") + ev.val("Segments:Length: + Relative") * lbasis) * scalar * lod_l).round().clamp(2.0, 120.0) as usize;
+        let n = lsegs.max(3);
         let influence = ev.val("Segments:Influence");
         let step = len / n as f32;
         let grav = ev.val("Spine:Shape:Gravity") + ev.val("Season:Gravity") * self.season;
@@ -952,6 +1079,16 @@ impl Builder<'_> {
         pts.push(pos);
         let mut zig_sign = 1.0;
         let allow_forces = g.b("Forces:Allow forces");
+        // Each force's amount for this branch (1 unless set), and its profile curve.
+        let force_amts: Vec<(u32, f32, Option<crate::curve::Curve>)> = g
+            .forces
+            .iter()
+            .map(|&f| {
+                let key = format!("Forces:Force:{f}:Amount");
+                let a = if g.vals.contains_key(&key) { ev.val(&key) } else { 1.0 };
+                (f, a, prof(g, &key))
+            })
+            .collect();
         for i in 0..n {
             let u = i as f32 / n as f32;
             let k = influence / n as f32;
@@ -981,7 +1118,8 @@ impl Builder<'_> {
                 }
             }
             if allow_forces {
-                d = apply_forces(&self.doc.objects, &g.forces, pos, d, k, dir, self.season);
+                let here: Vec<(u32, f32)> = force_amts.iter().map(|(f, a, c)| (*f, a * pe(c, u))).collect();
+                d = apply_forces(&self.doc.objects, &here, pos, d, k, dir, self.season);
             }
             d = d.norm();
             pos += d * step;
@@ -1045,7 +1183,7 @@ impl Builder<'_> {
         // Bifurcation children need the parent to fork: when the spine has no bend sharp enough
         // for them, kink it at the middle of their First..Last so the top leans one way and the
         // child (placed on the bend's outside) the other, like a Y.
-        for c in self.doc.children(g.id).filter(|c| c.mode() == Mode::Bifurcation && !c.hidden) {
+        for c in self.doc.children(g.id).filter(|c| c.mode() == Mode::Bifurcation && !c.hidden && !c.detached) {
             let thr = c.f("Generation:Bifurcation:Threshold") * 0.25;
             let (f, l) = (c.f("Generation:First").clamp(0.0, 1.0), c.f("Generation:Last").clamp(0.0, 1.0));
             let k = (((f + l) * 0.5) * (pts.len() - 1) as f32).round() as usize;
@@ -1139,15 +1277,8 @@ impl Builder<'_> {
         let flex: Vec<f32> = (0..=m).map(|i| pflex + wind_w * (i as f32 * step) / self.ref_len).collect();
 
         // Segment counts (estimated units: MECHANICS.md).
-        let scalar = ev.val("Segments:Scalar");
-        let lod_l = g.curve("Dynamic LOD:Length segments", true).map_or(1.0, |c| c.eval(self.lod));
         let lod_r = g.curve("Dynamic LOD:Radial segments", true).map_or(1.0, |c| c.eval(self.lod));
-        let lbasis = match g.idx("Segments:Length:Relative basis") {
-            0 => len,
-            1 => len / r0 * 0.25,
-            _ => parent.lsegs as f32,
-        };
-        let lsegs = ((ev.val("Segments:Length:Absolute") + ev.val("Segments:Length: + Relative") * lbasis) * scalar * lod_l).round().clamp(2.0, 120.0) as usize;
+        let lsegs = n;
         let rbasis = if g.idx("Segments:Radial:Relative basis") == 0 { r0 * 4.0 / self.doc.size_scalar().max(0.01) } else { parent.radial as f32 * 0.5 };
         let radial_n = ((ev.val("Segments:Radial:Absolute") + ev.val("Segments:Radial: + Relative") * rbasis) * scalar * lod_r).round().clamp(3.0, 48.0) as usize;
         *rng = ev.rng;
@@ -1168,9 +1299,9 @@ impl Builder<'_> {
             let frad: Vec<f32> = (0..=fm).map(|i| (r_at + (r_end - r_at) * (i as f32 / fm.max(1) as f32)).max(0.0002)).collect();
             let fflex: Vec<f32> = (0..=fm).map(|i| flex[(k + i).min(flex.len() - 1)]).collect();
             let flen: f32 = fpts.windows(2).map(|w| (w[1] - w[0]).len()).sum();
-            Box::new(Inst { key: key ^ 0xf0f0, pts: fpts, side: fsides, rad: frad, flex: fflex, len: flen.max(1e-3), level: parent.level + 1, phase: Rng::new(key ^ 0xf0f0).f() * TAU, broken: false, radial: radial_n, lsegs, fork: None })
+            Box::new(Inst { anc: [s.trel, parent.anc[0], parent.anc[1], parent.anc[2]], key: key ^ 0xf0f0, pts: fpts, side: fsides, rad: frad, flex: fflex, len: flen.max(1e-3), level: parent.level + 1, phase: Rng::new(key ^ 0xf0f0).f() * TAU, broken: false, radial: radial_n, lsegs, fork: None })
         });
-        Some(Inst { key, pts, side: sides, rad, flex, len, level: parent.level + 1, phase: rng.f() * TAU, broken, radial: radial_n, lsegs, fork })
+        Some(Inst { anc: [s.trel, parent.anc[0], parent.anc[1], parent.anc[2]], key, pts, side: sides, rad, flex, len, level: parent.level + 1, phase: rng.f() * TAU, broken, radial: radial_n, lsegs, fork })
     }
 
     fn push_v(&mut self, v: Vtx) -> u32 {
@@ -1190,7 +1321,7 @@ impl Builder<'_> {
         if raw.len() < 2 || total < 1e-4 {
             return None;
         }
-        let n = (g.f("Segments:Accuracy").round() as usize).clamp(4, 200);
+        let n = ((g.f("Segments:Length:Absolute") + g.f("Segments:Length: + Relative") * total) * g.f("Segments:Scalar").max(0.05)).round().clamp(4.0, 200.0) as usize;
         let mut pts = Vec::with_capacity(n + 1);
         let (mut seg, mut walked) = (0usize, 0.0f32);
         for i in 0..=n {
@@ -1203,7 +1334,7 @@ impl Builder<'_> {
             let f = ((target - walked) / l).clamp(0.0, 1.0);
             pts.push(raw[seg] + (raw[seg + 1] - raw[seg]) * f);
         }
-        let mut ev = Ev { g, trel: 0.5, rng: rng.clone(), add: g.inst.get(&key).map(|e| &e.add) };
+        let mut ev = Ev { g, trel: 0.5, rng: rng.clone(), add: g.inst.get(&key).map(|e| &e.add), up: parent.anc };
         // Gravity and noise, like a generated spine, kept on the drawn shape (base stays put).
         let grav = ev.val("Spine:Shape:Gravity") + ev.val("Season:Gravity") * self.season;
         let gc = prof(g, "Spine:Shape:Gravity");
@@ -1222,7 +1353,17 @@ impl Builder<'_> {
         }
         let size = self.doc.size_scalar() * ev.val("Generation:Size scalar");
         let pr = if parent.rad.iter().any(|&r| r > 0.0) { parent.nearest(pts[0]).1 } else { 0.0 };
-        let r0 = (ev.val("Skin:Radius:Absolute") * size + ev.val("Skin:Radius:+ % of parent") * pr).max(0.0005);
+        let mut r0 = (ev.val("Skin:Radius:Absolute") * size + ev.val("Skin:Radius:+ % of parent") * pr).max(0.0005);
+        // Its instance's own move, turn and scale (a duplicated instance is a drawn copy).
+        let mut total = total;
+        if let Some(e) = g.inst.get(&key) {
+            let dir = (pts[1] - pts[0]).norm();
+            let mut side0 = dir.perp();
+            inst_transform(&mut pts, &mut side0, dir, e);
+            let k = if e.scale > 0.0 { e.scale } else { 1.0 };
+            r0 *= k;
+            total *= k;
+        }
         let mut sd = (pts[1] - pts[0]).norm().perp();
         let mut sides = Vec::with_capacity(pts.len());
         for i in 0..pts.len() {
@@ -1241,16 +1382,17 @@ impl Builder<'_> {
         let lsegs = (n / 2).clamp(2, 120);
         let radial = (ev.val("Segments:Radial:Absolute") * ev.val("Segments:Scalar")).round().clamp(3.0, 48.0) as usize;
         *rng = ev.rng;
-        Some(Inst { key, pts, side: sides, rad, flex, len: total, level: parent.level + 1, phase: rng.f() * TAU, broken: false, radial, lsegs, fork: None })
+        Some(Inst { anc: [0.5, parent.anc[0], parent.anc[1], parent.anc[2]], key, pts, side: sides, rad, flex, len: total, level: parent.level + 1, phase: rng.f() * TAU, broken: false, radial, lsegs, fork: None })
     }
 
     fn skin(&mut self, g: &Gen, b: &Inst, parent: Option<&Inst>, rng: &mut Rng) {
-        let mut ev = Ev { g, trel: 0.5, rng: rng.clone(), add: None };
+        let mut ev = Ev { g, trel: 0.5, rng: rng.clone(), add: None, up: [b.anc[1], b.anc[2], b.anc[3], 0.5] };
         // Welding: near the base the skin flares out and every point that would sit inside the
         // parent is laid onto the parent's surface, so the branch grows smoothly out of it.
         let weld = parent.filter(|p| g.b("Skin:Welding:Enabled") && p.rad.iter().any(|&r| r > 0.0));
         let weld_len = b.rad[0].max(1e-4) * 2.0 * ev.val("Skin:Welding:Offset").max(0.05) * (1.0 + 10.0 * ev.val("Skin:Welding:Spread:Amount").max(0.0));
-        let weld_flare = ev.val("Skin:Welding:Spread:Upper scale").max(0.0) * 2.0;
+        let (flare_up, flare_down) = (ev.val("Skin:Welding:Spread:Upper scale").max(0.0) * 2.0, ev.val("Skin:Welding:Spread:Lower scale").max(0.0) * 2.0);
+        let par_tan = weld.map(|par| par.tangent_near(b.pts[0])).unwrap_or(V3::UP);
         let (mat, col) = self.mat_of(g);
         let col = if mat.and_then(|i| self.doc.materials.get(i)).is_some_and(|m| m.maps.first().is_some_and(|s| s.has_picture())) { [235; 3] } else { col };
         // Rings at even arc length; Optimization drops rings where the spine is straight.
@@ -1268,7 +1410,9 @@ impl Builder<'_> {
             kept.push(1.0);
             ring_u = kept;
         }
-        let radial = b.radial;
+        // Flares need enough sides to show each lobe.
+        let fl_count = if g.f("Displacement:Flares:Radius") > 0.0 { (3.0 * g.f("Displacement:Flares:Noise scale") + 2.0).round().clamp(2.0, 24.0) as usize } else { 0 };
+        let radial = if fl_count > 0 { (b.radial * 2).max(fl_count * 4).min(96) } else { b.radial };
         let roll = ev.val("Skin:Roll") * TAU;
         let (sq, sq_rot) = (ev.val("Skin:Squash:Amount").clamp(0.0, 0.95), ev.val("Skin:Squash:Rotate") * PI);
         let lsr = ev.val("Skin:Light seam reduction");
@@ -1297,9 +1441,55 @@ impl Builder<'_> {
             ev.val("Displacement:Flares:Angle") * PI,
         );
         let fseed = ev.val("Displacement:Flares:Seed").abs() as u64;
+        // Flares: Noise scale sets how many (1 gives 5); each has its own angle, strength and
+        // height, and wanders a little as it climbs.
+        let flares: Vec<(f32, f32, f32)> = if fl_r > 0.0 {
+            let n = (3.0 * fl_ns + 2.0).round().clamp(2.0, 24.0) as usize;
+            let mut fr = Rng::new(fseed ^ 0xf1a2e5);
+            (0..n).map(|k| ((k as f32 + 0.35 * fr.s()) / n as f32 * TAU + fl_ang, 0.6 + 0.4 * fr.f(), fl_h * (0.7 + 0.6 * fr.f()))).collect()
+        } else {
+            vec![]
+        };
+        let fl_width = if flares.is_empty() { 1.0 } else { PI / flares.len() as f32 * (1.25 - 0.75 * fl_pinch) };
+        if fl_r > 0.0 {
+            // Enough rings up the flared part to show their shape.
+            let top = (fl_h * 1.3).min(1.0);
+            ring_u.extend((1..12).map(|i| top * i as f32 / 12.0));
+            ring_u.sort_by(|a, b| a.total_cmp(b));
+            ring_u.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+        }
+        let shaped = fl_r > 0.0 || disp != 0.0 || fine != 0.0 || shape != 0.0 || dlayers.iter().any(|l| l.0 != 0.0);
+        // Per vertex: its unshaped normal, how much of it the weld keeps, and the light-seam tilt.
+        let mut keep: Vec<(V3, f32, V3)> = vec![];
         let flutter_k = if b.level >= 3 { 1.0 } else { 0.0 };
         let r_base = b.rad[0].max(1e-4);
         let base = self.mesh.v.len() as u32;
+        // UV mapping: wraps around (U), repeats along (V), skewed and twisted by Bend; with
+        // Tiling ▸ Areas the uvs repeat inside one of the material's UV areas.
+        // 0 (as some saved files have, from before these settings worked) means 1.
+        let nz = |x: f32| if x.abs() < 1e-3 { 1.0 } else { x.max(0.01) };
+        let u_tiles = nz(ev.val("UV Mapping:U:Absolute"));
+        let u_off = ev.val("UV Mapping:U:Offset");
+        let (v_style, v_end) = (g.idx("UV Mapping:V:Style"), g.idx("UV Mapping:V:Anchor") == 1);
+        let (v_scale, v_off) = (nz(ev.val("UV Mapping:V:Scale")), ev.val("UV Mapping:V:Offset"));
+        let (tilt, uv_twist) = (ev.val("UV Mapping:Bend:Tilt"), ev.val("UV Mapping:Bend:Twist"));
+        let areas: &[crate::model::UvArea] = mat.and_then(|i| self.doc.materials.get(i)).map_or(&[], |m| &m.uv_areas);
+        let area = if g.idx("UV Mapping:Tiling:Style") >= 1 && !areas.is_empty() {
+            let pick = g.f("UV Mapping:Tiling:Area").max(0.0) as usize;
+            let i = if pick == 0 || pick > areas.len() { (hash(b.key, 0xa4ea) % areas.len() as u64) as usize } else { pick - 1 };
+            Some(i)
+        } else {
+            None
+        };
+        // The area's shape (width over height, in picture units), so repeats keep its proportion.
+        let area_aspect = area.map_or(1.0, |i| {
+            let q = areas[i].pts;
+            let w = ((q[1][0] - q[0][0]).powi(2) + (q[1][1] - q[0][1]).powi(2)).sqrt();
+            let h = ((q[3][0] - q[0][0]).powi(2) + (q[3][1] - q[0][1]).powi(2)).sqrt();
+            (w / h.max(1e-4)).max(1e-3)
+        });
+        let uv_fit = g.idx("UV Mapping:Tiling:Fit");
+        let circ = TAU * r_base;
         for &u in &ring_u {
             let (p, tan, side, r, fl) = b.at(u);
             let s_along = u * b.len;
@@ -1338,18 +1528,36 @@ impl Builder<'_> {
                 if shape != 0.0 {
                     push += shape * pe(&sc, u) * (a * shape_n + shape_tw * u * TAU).cos() * r * 0.3;
                 }
-                if fl_r > 0.0 && u < fl_h {
-                    let fall = (1.0 - u / fl_h).powf(1.5 + fl_pinch * 2.0);
-                    let ridge = (noise1(fseed, (a + fl_ang) / TAU * 6.0 * fl_ns) * 0.5 + 0.5).powf(1.0 + fl_pinch * 3.0);
-                    push += fl_r * r_base * fall * ridge;
+                if fl_r > 0.0 {
+                    let mut lobe = 0.0f32;
+                    let mut swell = 0.0f32;
+                    for (k, &(fa, fs, fh)) in flares.iter().enumerate() {
+                        if u >= fh {
+                            continue;
+                        }
+                        let x = u / fh;
+                        // Concave buttress: steep at the ground, easing into the trunk.
+                        let fall = (1.0 - x).powf(2.0 + fl_pinch * 2.0);
+                        let wander = 0.35 * fl_width * noise1(fseed ^ k as u64, x * 3.0);
+                        let d = (a - fa - wander + PI).rem_euclid(TAU) - PI;
+                        lobe = lobe.max(fs * fall * (-(d / fl_width).powi(2)).exp());
+                        swell = swell.max(fall);
+                    }
+                    // Lobes, plus a gentle swelling of the whole base between them.
+                    push += fl_r * r_base * (lobe + 0.2 * swell);
                 }
                 let mut pos = p + off + nrm * push + tan * (push * disp_len);
                 let mut n_out = nrm;
+                let mut weld_keep = 0.0;
                 if let Some(par) = weld.filter(|_| s_along < weld_len) {
                     let x = 1.0 - s_along / weld_len;
                     let w = x * x * x * (x * (x * 6.0 - 15.0) + 10.0); // smootherstep: 1 at the base, 0 at the end
                     // The flare never grows past the parent's own thickness.
                     let (_, pr_c) = par.nearest(p);
+                    // Upper scale flares the side facing the parent's tip, Lower scale the side
+                    // facing its base, blended around the ring.
+                    let up = (nrm.dot(par_tan) * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let weld_flare = flare_down + (flare_up - flare_down) * up;
                     let grow = (1.0 + w * weld_flare).min((pr_c * 0.95 / r.max(1e-6)).max(1.0));
                     pos += off * (grow - 1.0);
                     let (q, pr) = par.nearest(pos);
@@ -1361,12 +1569,17 @@ impl Builder<'_> {
                     if d > 1e-6 {
                         n_out = (nrm * (1.0 - w) + out * (w / d)).norm();
                     }
+                    weld_keep = w;
+                }
+                let seam = if lsr > 0.0 { tan * (lsr * (1.0 - u).powi(3) * 2.0) } else { V3::default() };
+                if shaped {
+                    keep.push((n_out, weld_keep, seam));
                 }
                 if lsr > 0.0 {
-                    n_out = (n_out + tan * (lsr * (1.0 - u).powi(3) * 2.0)).norm();
+                    n_out = (n_out + seam).norm();
                 }
-                let shade = 0.92 + 0.08 * ((k * 7 + (u * 97.0) as usize * 3) % 5) as f32 / 4.0;
-                let c = col.map(|x| (x as f32 * shade) as u8);
+                // One even bark colour (a per-vertex dither made the trunk look blotchy).
+                let c = col;
                 self.push_v(Vtx {
                     p: pos,
                     n: n_out,
@@ -1377,9 +1590,36 @@ impl Builder<'_> {
                     gen: g.id,
                     inst: b.key,
                     two_sided: false,
-                    // Bark repeats once per its own circumference along the branch.
-                    uv: [k as f32 / radial as f32, s_along / (TAU * r_base)],
+                    uv: {
+                        let along = if v_end { b.len - s_along } else { s_along };
+                        let share = (along / b.len.max(1e-6)).clamp(0.0, 1.0);
+                        let around = k as f32 / radial as f32;
+                        let (mut uu, mut vv) = match (area, uv_fit) {
+                            // The area fits once around and repeats up in proportion.
+                            (Some(_), 0) => (around, along / (circ / area_aspect)),
+                            // It fits the length and repeats around in proportion.
+                            (Some(_), 1) => (around * circ / (b.len.max(1e-6) * area_aspect), share.min(0.9999)),
+                            (Some(_), _) => (around, share.min(0.9999)),
+                            _ => {
+                                let v = match v_style {
+                                    0 => along / 10.0 * v_scale,
+                                    2 => share * v_scale,
+                                    // Square repeats: one per (circumference / wraps) of length.
+                                    _ => along / (circ / u_tiles) * v_scale,
+                                };
+                                (around * u_tiles, v)
+                            }
+                        };
+                        uu += u_off + tilt * vv + uv_twist * share;
+                        vv += v_off;
+                        if area.is_some() && uv_fit != 0 {
+                            // Fixed along the length: stay inside the area (no wrap at the tip).
+                            vv = vv.min(0.9999);
+                        }
+                        [uu, vv]
+                    },
                     mat: mat.map_or(0, |m| m as u16 + 1),
+                    area: area.map_or(0, |i| i as u16 + 1),
                 });
             }
         }
@@ -1395,6 +1635,54 @@ impl Builder<'_> {
                 self.mesh.tris.push([a, bb, c]);
                 self.mesh.tris.push([bb, d, c]);
                 count += 2;
+            }
+        }
+        // Shaped skin (flares, displacement) gets normals from its own surface, so the bumps
+        // shade; the weld keeps its blend toward the parent.
+        if shaped {
+            let nv = self.mesh.v.len() - base as usize;
+            let mut acc = vec![V3::default(); nv];
+            for t in &self.mesh.tris[self.mesh.tris.len() - count as usize..] {
+                let [i, j, k] = t.map(|x| (x - base) as usize);
+                let (a, bb, c) = (self.mesh.v[i + base as usize].p, self.mesh.v[j + base as usize].p, self.mesh.v[k + base as usize].p);
+                let f = (bb - a).cross(c - a);
+                acc[i] += f;
+                acc[j] += f;
+                acc[k] += f;
+            }
+            let mut nn: Vec<V3> = acc
+                .iter()
+                .zip(&keep)
+                .map(|(n, (orig, _, _))| {
+                    let n = if n.len() > 1e-12 { n.norm() } else { *orig };
+                    if n.dot(*orig) < 0.0 { -n } else { n }
+                })
+                .collect();
+            // Smooth them over their neighbours (the skin is a grid of rings x sides) so small
+            // bumps don't speckle the shading.
+            let (rings_n, sides) = (ring_u.len(), radial);
+            if nn.len() == rings_n * sides {
+                for _ in 0..2 {
+                    let prev = nn.clone();
+                    for ri in 0..rings_n {
+                        for k in 0..sides {
+                            let i = ri * sides + k;
+                            let mut sum = prev[i] * 2.0 + prev[ri * sides + (k + 1) % sides] + prev[ri * sides + (k + sides - 1) % sides];
+                            if ri > 0 {
+                                sum += prev[i - sides];
+                            }
+                            if ri + 1 < rings_n {
+                                sum += prev[i + sides];
+                            }
+                            nn[i] = sum.norm();
+                        }
+                    }
+                }
+            }
+            for (vi, (n, (orig, w, seam))) in nn.into_iter().zip(keep).enumerate() {
+                // Half the surface normal: big shapes (flares) shade, small bumps stay soft.
+                let n = (n + orig).norm();
+                self.mesh.v[base as usize + vi].n = (n * (1.0 - w) + orig * w + seam).norm();
             }
         }
         self.mesh.branch_tris += count;
@@ -1463,7 +1751,7 @@ impl Builder<'_> {
     }
 
     fn leaf(&mut self, g: &Gen, parent: &Inst, s: Spot, rng: &mut Rng) {
-        let mut ev = Ev { g, trel: s.trel, rng: rng.clone(), add: None };
+        let mut ev = Ev { g, trel: s.trel, rng: rng.clone(), add: None, up: parent.anc };
         // Season: each leaf changes on its own schedule and falls at Drop time.
         let season = ((self.season - ev.val("Season:Start offset")) * ev.val("Season:Time scale")).clamp(0.0, 1.0);
         let drop = ev.val("Season:Drop time");
@@ -1572,6 +1860,10 @@ impl Builder<'_> {
         if ko > 0.0 && self.crowd.entry(g.id).or_default().crowded(base + y * (size * 0.5), ko * size) {
             return;
         }
+        let clip = ev.f("Generation:Shared:Boundaries:Clip") * self.doc.size_scalar();
+        if clip > 0.0 && self.clip_crowd.entry(g.id).or_default().crowded(base, clip) {
+            return;
+        }
         let (type_mat, type_mesh) = self.leaf_type(g, &mut ev.rng);
         let (mesh_idx, pts, tris, pivot) = self.cutout_for(type_mat, type_mesh);
         let (mat, col0) = match type_mat.filter(|&i| i < self.doc.materials.len()) {
@@ -1639,7 +1931,7 @@ impl Builder<'_> {
                 let pc = paint.get(k).copied().unwrap_or([255, 255, 255]);
                 let c = [0, 1, 2].map(|i| (col[i] as u32 * pc[i] as u32 / 255) as u8);
                 let fl = pflex + wind_w * (size * yn) / self.ref_len;
-                self.push_v(Vtx { p: w, n, c, flex: fl, flutter: wind_w * ripple * (0.3 + 0.7 * yn), phase: ph, gen: g.id, inst: 0, two_sided: true, uv: q, mat: mat.map_or(0, |m| m as u16 + 1) });
+                self.push_v(Vtx { p: w, n, c, flex: fl, flutter: wind_w * ripple * (0.3 + 0.7 * yn), phase: ph, gen: g.id, inst: 0, two_sided: true, uv: q, mat: mat.map_or(0, |m| m as u16 + 1), area: 0 });
             }
             for t in &tris {
                 self.mesh.tris.push([first + t[0] as u32, first + t[1] as u32, first + t[2] as u32]);
@@ -1652,7 +1944,7 @@ impl Builder<'_> {
     }
 
     fn frond(&mut self, g: &Gen, parent: &Inst, s: Spot, rng: &mut Rng) {
-        let mut ev = Ev { g, trel: s.trel, rng: rng.clone(), add: None };
+        let mut ev = Ev { g, trel: s.trel, rng: rng.clone(), add: None, up: parent.anc };
         let season = ((self.season - ev.val("Season:Start offset")) * ev.val("Season:Time scale")).clamp(0.0, 1.0);
         let drop = ev.val("Season:Drop time");
         if self.season > 0.0 && drop < 1.0 && season > drop {
@@ -1664,11 +1956,14 @@ impl Builder<'_> {
         let (start, end) = (ev.val("Shape:Boundary:Start").clamp(0.0, 1.0), ev.val("Shape:Boundary:End").clamp(0.0, 1.0));
         let height = ev.val("Shape:Scale:Height").max(0.01);
         let end = start + (end - start) * height;
-        let rows = (g.f("Segments:Accuracy").round() as usize).clamp(2, 100);
-        let cols = ((ev.val("Segments:Width:Absolute").round() as usize) | 1).clamp(3, 65);
+        // Segments along: Segments ▸ Length ▸ Absolute, or (0) as many as the stem has.
+        let abs_rows = g.f("Segments:Length:Absolute").round();
+        let rows = if abs_rows >= 1.0 { abs_rows as usize } else { parent.lsegs }.clamp(2, 200);
+        // Points across: segments + 1 (one segment is a flat card).
+        let mut cols = (ev.val("Segments:Width:Absolute").round().max(1.0) as usize).min(64) + 1;
         let width = ev.val("Shape:Scale:Width") * parent.len;
         let wc = prof(g, "Shape:Scale:Width");
-        let (grav, fold, curl, roll) = (
+        let (grav, fold, twist, roll) = (
             ev.val("Shape:Gravity") + ev.val("Season:Gravity") * season,
             ev.val("Shape:Fold") + ev.val("Season:Fold") * season,
             ev.val("Shape:Curl") + ev.val("Season:Curl") * season,
@@ -1680,7 +1975,29 @@ impl Builder<'_> {
         let (l_align, l_spread) = (ev.val("Lighting:Alignment"), ev.val("Lighting:Spread"));
         let wind_w = ev.val("Wind:Weight");
         let flip = g.b("Material:Flip") && ev.rng.f() < 0.5;
-        let (_, pts, tris, pivot) = self.cutout_of(g, g.mesh);
+        // The frond's outline: a plain card (full width end to end), the chosen mesh, or one of
+        // the material's cutout meshes, stretched along the stem.
+        let source = g.idx("Material:Frond:Source");
+        let (pts, tris, pivot) = match source {
+            1 => {
+                let (_, p, t, pv) = self.cutout_of(g, g.mesh);
+                (p, t, pv)
+            }
+            2 => {
+                let m = g.material.and_then(|i| self.doc.materials.get(i));
+                let mut list: Vec<usize> = m.map(|m| m.cut_rows.iter().flatten().copied().chain(m.cutout).collect()).unwrap_or_default();
+                list.dedup();
+                let pick = (!list.is_empty()).then(|| list[(ev.rng.f() * list.len() as f32) as usize % list.len()]);
+                let (_, p, t, pv) = self.cutout_for(g.material, pick);
+                (p, t, pv)
+            }
+            _ => (vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], vec![[0, 1, 2], [0, 2, 3]], [0.5, 0.0]),
+        };
+        let card = source == 0;
+        // Folding needs a crease down the middle.
+        if fold != 0.0 && cols < 3 {
+            cols = 3;
+        }
         let (ymin, ymax) = pts.iter().fold((f32::MAX, f32::MIN), |(a, b), q| (a.min(q[1]), b.max(q[1])));
         let (mat, col0) = self.mat_of(g);
         let col = self.leaf_base(mat, col0, &mut ev.rng);
@@ -1692,12 +2009,14 @@ impl Builder<'_> {
         for i in 0..=rows {
             let v = i as f32 / rows as f32;
             let my = ymin + (ymax - ymin) * v.clamp(0.001, 0.999);
-            let (lo, hi) = cutout::span_at(&pts, &tris, my).unwrap_or((pivot[0], pivot[0]));
+            let (lo, hi) = if card { (0.0, 1.0) } else { cutout::span_at(&pts, &tris, my).unwrap_or((pivot[0], pivot[0])) };
+            let my = if card { v } else { my };
             let t = start + (end - start) * v;
             let (p, tan, side, _, fl) = parent.at(t);
             let normal = side;
             let across = tan.cross(normal).norm();
-            let rr = roll * pe(&rc, v) * PI;
+            // Roll turns the whole card around its spine; Twist turns it more toward the tip.
+            let rr = roll * pe(&rc, v) * PI + twist * pe(&cc, v) * v * PI;
             let (across, normal) = (across.rotate(tan, rr), normal.rotate(tan, rr));
             let w = width * pe(&wc, v);
             for j in 0..cols {
@@ -1709,8 +2028,9 @@ impl Builder<'_> {
                 }
                 let xn = ((mx - pivot[0]) / 0.5).clamp(-1.0, 1.0);
                 let sk = side_k[(xo >= 0.0) as usize];
-                let ang = xo.signum() * (fold * PI * 0.5 + curl * pe(&cc, v) * xn.abs() * PI * 0.5) * sk;
-                let off = across * (xo.abs() * ang.cos() * xo.signum()) + normal * (xo.abs() * ang.sin());
+                // Fold lifts both halves the same way about the spine (a V, or an A when negative).
+                let ang = fold * PI * 0.5 * sk;
+                let off = across * (xo * ang.cos()) + normal * (xo.abs() * ang.sin());
                 let droop = -V3::UP * (grav * pe(&gc, v) * xn * xn * w * sk);
                 grid.push(p + off + droop);
                 uvs.push([mx, my]);
@@ -1750,7 +2070,7 @@ impl Builder<'_> {
             }
             let tint = 0.9 + 0.12 * ((i as f32 / rows as f32) - 0.5);
             let c = col.map(|x| (x as f32 * tint).min(255.0) as u8);
-            self.push_v(Vtx { p: grid[k], n, c, flex: flexes[k].0, flutter: flexes[k].1, phase: ph, gen: g.id, inst: 0, two_sided: true, uv: uvs[k], mat: mat.map_or(0, |m| m as u16 + 1) });
+            self.push_v(Vtx { p: grid[k], n, c, flex: flexes[k].0, flutter: flexes[k].1, phase: ph, gen: g.id, inst: 0, two_sided: true, uv: uvs[k], mat: mat.map_or(0, |m| m as u16 + 1), area: 0 });
         }
         let two = g.b("Material:Two sided");
         for t in &ftris {
@@ -1889,11 +2209,12 @@ mod tests {
         s.radius = 2.0;
         let mut f = SceneObj::new(ObjKind::Direction, 1, 10.0);
         f.dir = [1.0, 0.0, 0.0];
-        assert!(apply_forces(&[f.clone()], &[0], V3::default(), V3::UP, 0.1, V3::UP, 0.0).x > 0.0, "direction force bends");
+        assert!(apply_forces(&[f.clone()], &[(0, 1.0)], V3::default(), V3::UP, 0.1, V3::UP, 0.0).x > 0.0, "direction force bends");
+        assert_eq!(apply_forces(&[f.clone()], &[(0, 0.0)], V3::default(), V3::UP, 0.1, V3::UP, 0.0), V3::UP, "a branch's amount of 0 turns the force off for it");
         let mut wind = SceneObj::new(ObjKind::SeasonWind, 1, 10.0);
         wind.dir = [1.0, 0.0, 0.0];
-        assert_eq!(apply_forces(&[wind.clone()], &[0], V3::default(), V3::UP, 0.1, V3::UP, 0.0), V3::UP, "season wind is still in summer");
-        assert!(apply_forces(&[wind], &[0], V3::default(), V3::UP, 0.1, V3::UP, 1.0).x > 0.0, "and blows in autumn");
+        assert_eq!(apply_forces(&[wind.clone()], &[(0, 1.0)], V3::default(), V3::UP, 0.1, V3::UP, 0.0), V3::UP, "season wind is still in summer");
+        assert!(apply_forces(&[wind], &[(0, 1.0)], V3::default(), V3::UP, 0.1, V3::UP, 1.0).x > 0.0, "and blows in autumn");
         let mut ko = SceneObj::new(ObjKind::Knockout, 1, 10.0);
         ko.pos = [0.0, 0.0, 0.0];
         ko.radius = 1.0;
@@ -1915,14 +2236,10 @@ mod tests {
         let mut d = base.clone();
         d.get_mut(b1).unwrap().vals.insert("Generation:Knockout".into(), pv(1.0, 0.0));
         assert!(count(&d) < count(&base), "knockout thins crowded branches");
-        // Clip removes what Position pushes past Last.
+        // Clip prunes instances that start closer than it to one already kept.
         let mut d = base.clone();
-        let g = d.get_mut(b1).unwrap();
-        g.vals.insert("Generation:Shared:Position".into(), pv(0.3, 0.0));
-        g.vals.insert("Generation:Shared:Boundaries:Clip".into(), pv(0.0, 0.0));
-        let tight = count(&d);
-        d.get_mut(b1).unwrap().vals.insert("Generation:Shared:Boundaries:Clip".into(), pv(1.0, 0.0));
-        assert!(tight < count(&d), "clip 0 drops pushed nodes, clip 1 keeps them");
+        d.get_mut(b1).unwrap().vals.insert("Generation:Shared:Boundaries:Clip".into(), pv(3.0, 0.0));
+        assert!(count(&d) < count(&base), "a wider clip prunes crowded instances");
         // Break picks different branches per seed.
         let mut d = base.clone();
         d.get_mut(b1).unwrap().vals.insert("Spine:Break:Chance".into(), pv(0.5, 0.0));
@@ -2026,6 +2343,124 @@ mod tests {
         let reds = mesh.v.iter().filter(|v| v.gen == lid && v.mat as usize == red + 1).count();
         let all = mesh.v.iter().filter(|v| v.gen == lid).count();
         assert!(reds > 0 && reds < all, "some leaves, not all, use the added type ({reds} of {all})");
+    }
+
+    #[test]
+    fn urchin_spreads_spikes_over_a_ball() {
+        let mut d = template("Broadleaf");
+        let b1 = d.gens.iter().find(|g| g.name == "Branch 1").unwrap().id;
+        let g = d.get_mut(b1).unwrap();
+        g.set_mode(Mode::Urchin);
+        g.set("Generation:Urchin:Count", 20.0);
+        g.set("Generation:Urchin:Radius", 1.0);
+        let m = build_lod(&d, 0.0);
+        let spikes: Vec<&InstInfo> = m.insts.values().filter(|i| i.gen == b1).collect();
+        assert!(!spikes.is_empty());
+        // Spikes on one parent point every way: some up, some down.
+        assert!(spikes.iter().any(|i| i.pts[1].y > i.pts[0].y) && spikes.iter().any(|i| i.pts[1].y < i.pts[0].y));
+        // Start 0.5: only the upper half gets spikes, all pointing up its pole side.
+        d.get_mut(b1).unwrap().set("Generation:Urchin:Start", 0.5);
+        let m = build_lod(&d, 0.0);
+        assert!(m.insts.values().any(|i| i.gen == b1), "the upper half still has spikes");
+        // A green curve on length runs from Start to End: the last spikes grow longer.
+        d.get_mut(b1).unwrap().set_curve("Spine:Length:Absolute", false, crate::curve::preset("Linear up"));
+        d.get_mut(b1).unwrap().set("Spine:Length:Absolute", 5.0);
+        d.get_mut(b1).unwrap().set("Spine:Length:+ % of parent", 0.0);
+        let lens: Vec<f32> = build_lod(&d, 0.0).insts.values().filter(|i| i.gen == b1).map(|i| i.pts.windows(2).map(|w| (w[1] - w[0]).len()).sum()).collect();
+        let (lo, hi) = lens.iter().fold((f32::MAX, 0.0f32), |(a, b), &l| (a.min(l), b.max(l)));
+        assert!(hi > lo * 1.5, "the curve spreads the spike lengths ({lo}..{hi})");
+    }
+
+    #[test]
+    fn spine_fold_tilts_children() {
+        let mut d = template("Broadleaf");
+        let b1 = d.gens.iter().find(|g| g.name == "Branch 1").unwrap().id;
+        let tip_y = |d: &Doc| build_lod(d, 0.0).insts.values().filter(|i| i.gen == b1).map(|i| i.pts.last().unwrap().y).sum::<f32>();
+        let flat = tip_y(&d);
+        d.get_mut(b1).unwrap().set("Spine:Orientation:Fold", 0.5);
+        assert!((tip_y(&d) - flat).abs() > 1e-3, "fold moves the children");
+    }
+
+    #[test]
+    fn parent_curves_can_follow_an_ancestor() {
+        let mut d = template("Broadleaf");
+        let b2 = d.gens.iter().find(|g| g.name == "Branch 2").unwrap().id;
+        let mut c = crate::curve::preset("Linear up");
+        d.get_mut(b2).unwrap().set_curve("Spine:Length:Absolute", false, c.clone());
+        d.get_mut(b2).unwrap().set("Spine:Length:Absolute", 4.0);
+        let a = build_lod(&d, 0.0).v.len();
+        c.level = 1;
+        d.get_mut(b2).unwrap().set_curve("Spine:Length:Absolute", false, c);
+        assert_ne!(a, build_lod(&d, 0.0).v.len(), "reading the grandparent changes the branches");
+    }
+
+    #[test]
+    fn frond_sources_build() {
+        let mut d = template("Palm");
+        let Some(f) = d.gens.iter().find(|g| g.kind == Kind::Frond).map(|g| g.id) else { return };
+        for src in [0.0, 1.0, 2.0] {
+            d.get_mut(f).unwrap().set("Material:Frond:Source", src);
+            d.get_mut(f).unwrap().set("Segments:Width:Absolute", 1.0);
+            let m = build_lod(&d, 0.0);
+            assert!(m.v.iter().any(|v| v.gen == f), "source {src} makes fronds");
+        }
+    }
+
+    #[test]
+    fn instance_copies_stay_on_their_parent() {
+        let mut d = template("Broadleaf");
+        let b1 = d.gens.iter().find(|g| g.name == "Branch 1").unwrap().id;
+        let m = build_lod(&d, 0.0);
+        let (&src, info) = m.insts.iter().find(|(_, i)| i.gen == b1).unwrap();
+        let ck = 0xabcd_ef01u64 | 1;
+        d.get_mut(b1).unwrap().copies.push((src, ck));
+        let m2 = build_lod(&d, 0.0);
+        let copy = m2.insts.get(&ck).expect("the copy grows");
+        assert_eq!(copy.parent, info.parent, "on the same parent instance");
+        assert!((copy.pts[0] - info.pts[0]).len() < 1e-4, "from the same spot");
+        // Detached generators (wire deleted) aren't grown.
+        d.get_mut(b1).unwrap().detached = true;
+        assert!(build_lod(&d, 0.0).insts.values().all(|i| i.gen != b1));
+    }
+
+    #[test]
+    fn uv_areas_tag_the_bark() {
+        let mut d = template("Broadleaf");
+        let trunk = d.gens.iter().find(|g| g.name == "Trunk").unwrap().id;
+        let Some(mi) = d.get(trunk).unwrap().material else { return };
+        d.materials[mi].uv_areas = vec![crate::model::UvArea::new(1), crate::model::UvArea::new(2)];
+        let g = d.get_mut(trunk).unwrap();
+        g.set("UV Mapping:Tiling:Style", 1.0);
+        g.set("UV Mapping:Tiling:Area", 2.0);
+        g.set("UV Mapping:Tiling:Fit", 2.0);
+        let m = build_lod(&d, 0.0);
+        let bark: Vec<&Vtx> = m.v.iter().filter(|v| v.gen == trunk).collect();
+        assert!(bark.iter().all(|v| v.area == 2), "the second area");
+        assert!(bark.iter().all(|v| (0.0..1.0).contains(&v.uv[1])), "UV fixed stays inside the area along the length");
+    }
+
+    #[test]
+    fn drawn_copies_follow_their_instance_move() {
+        let mut d = template("Broadleaf");
+        let trunk = d.gens.iter().find(|g| g.name == "Trunk").unwrap().id;
+        d.get_mut(trunk).unwrap().drawn.push(crate::model::DrawnSpline { parent: 0, pts: vec![[50.0, 0.0, 0.0], [50.0, 5.0, 0.0], [50.0, 10.0, 0.0]] });
+        let key = drawn_key(trunk, d.get(trunk).unwrap().drawn.len() - 1);
+        let far = |d: &Doc| build_lod(d, 0.0).insts.get(&key).map(|i| i.pts[0].x).unwrap_or(f32::NAN);
+        let before = far(&d);
+        d.get_mut(trunk).unwrap().inst.insert(key, crate::model::InstEdit { offset: [5.0, 0.0, 0.0], ..Default::default() });
+        assert!((far(&d) - before - 5.0).abs() < 1e-3, "moved from {before} to {}", far(&d));
+    }
+
+    #[test]
+    fn flares_make_separate_lobes_at_the_base() {
+        let mut d = template("Broadleaf");
+        let trunk = d.gens.iter().find(|g| g.name == "Trunk").unwrap().id;
+        d.get_mut(trunk).unwrap().vals.insert("Displacement:Flares:Radius".into(), pv(1.0, 0.0));
+        let m = build_lod(&d, 0.0);
+        // Distance from the trunk's axis of its lowest vertices: lobes reach far, gaps stay close.
+        let low: Vec<f32> = m.v.iter().filter(|v| v.gen == trunk && v.p.y < 0.05).map(|v| (v.p.x * v.p.x + v.p.z * v.p.z).sqrt()).collect();
+        let (lo, hi) = low.iter().fold((f32::MAX, 0.0f32), |(a, b), &r| (a.min(r), b.max(r)));
+        assert!(!low.is_empty() && hi > lo * 1.4, "lobes {lo}..{hi}");
     }
 
     #[test]

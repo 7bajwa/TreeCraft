@@ -121,10 +121,12 @@ pub enum Mode {
     Bifurcation,
     Flood,
     Parent,
+    /// Spikes spread evenly over a ball (count, radius, height).
+    Urchin,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 10] = [
+    pub const ALL: [Mode; 11] = [
         Mode::Classic,
         Mode::Proportional,
         Mode::ProportionalSteps,
@@ -135,6 +137,7 @@ impl Mode {
         Mode::Bifurcation,
         Mode::Flood,
         Mode::Parent,
+        Mode::Urchin,
     ];
     pub fn label(self) -> &'static str {
         spec::MODE_GROUPS[self as usize]
@@ -176,6 +179,15 @@ pub struct Gen {
     /// Generated instances turned into hand-drawn splines (they aren't generated any more).
     #[serde(default)]
     pub replaced: std::collections::BTreeSet<u64>,
+    /// Copies of generated instances: (the instance copied, the copy's own key). A copy grows
+    /// from the same spot on the same parent, so it follows the parent; its move, turn and
+    /// scale live in `inst` under its own key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<(u64, u64)>,
+    /// Its wire to the parent was deleted in the graph: it stays in the file but isn't grown
+    /// until it is dropped onto a node again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
     /// The tree's seasons, in order (empty: the four default ones). Only the Tree uses it.
     #[serde(default)]
     pub seasons: Vec<SeasonDef>,
@@ -308,6 +320,8 @@ impl Gen {
             inst: BTreeMap::new(),
             drawn: vec![],
             replaced: Default::default(),
+            copies: vec![],
+            detached: false,
             seasons: vec![],
             mat_set: None,
             disp_map: None,
@@ -387,7 +401,7 @@ impl Gen {
         self.vals.insert(key.to_string(), pv(v, var));
     }
     pub fn mode(&self) -> Mode {
-        Mode::ALL[self.idx(MODE_KEY).min(9)]
+        Mode::ALL[self.idx(MODE_KEY).min(Mode::ALL.len() - 1)]
     }
     pub fn set_mode(&mut self, m: Mode) {
         self.set(MODE_KEY, m as usize as f32);
@@ -1075,7 +1089,9 @@ impl Doc {
             && self.get(parent).is_some_and(|p| p.kind.can_have_children())
             && !self.subtree_ids(id).contains(&parent);
         if ok {
-            self.get_mut(id).unwrap().parent = Some(parent);
+            let g = self.get_mut(id).unwrap();
+            g.parent = Some(parent);
+            g.detached = false;
         }
         ok
     }

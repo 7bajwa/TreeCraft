@@ -21,7 +21,7 @@ const GENERATION: &str = r#"
 Mode = mode ; How children are placed on their parent
 # Classic @
 Style = combo 0 Absolute|Relative ; Absolute: Frequency is the exact count. Relative: it scales with the parent's length
-Frequency = num 1 0 50 v p ; Number of nodes (per step when steps are on)
+Frequency = int 1 0 50 v p ; Number of nodes (per step when steps are on)
 - Orientation
 Balanced = check 1 ; Space the nodes evenly around the parent
 Offset = num 0 0 1 v ; Random turn added to each node
@@ -30,12 +30,12 @@ Roll = num 0 -1 1 v f=0,0;1,0 ; Turn added to every node
 Alignment = combo 0 None|Align|Center align x ; Which way the first node faces
 - Steps
 Enabled = check 0 ; Group the nodes into steps along the parent
-Number = num 5 1 50 v ; How many steps
+Number = int 5 1 50 v ; How many steps
 Spread = num 0 0 1 v ; How far nodes in a step may slide from its centre
 Roll = num 0 -1 1 v ; Extra turn for each step
 Per step frequency = check 0 ; Frequency counts nodes per step instead of in total
 # Proportional
-Number = num 2 0 50 v p ; Children on the longest parent; shorter parents get fewer
+Number = int 2 0 50 v p ; Children on the longest parent; shorter parents get fewer
 Jumble = num 0 0 1 v ; Random turn for each child
 Sweep = num 1 0 1 v ; Share of a full turn the children spread over
 Roll = num 0 -1 1 v f=0,0;1,0 ; Turn added to the whole group
@@ -43,9 +43,9 @@ Favor splits = num 0 0 1 v x ; Prefer split branch ends
 Align style = combo 1 Individual|Group ; Roll each child, or the group, toward the sky
 Align = check 1 ; Turn children so their top faces up
 # Proportional Steps
-Steps = num 1 0 50 v ; Steps on a parent of average length
+Steps = int 1 0 50 v ; Steps on a parent of average length
 - Per Step
-Number = num 1 0 20 v ; Nodes in each step
+Number = int 1 0 20 v ; Nodes in each step
 Offset = num 0 0 1 v ; How far nodes may slide toward the next step
 Roll = num 0 -1 1 v ; Turn added per step
 - @
@@ -55,7 +55,7 @@ Roll = num 0 -1 1 v f=0,0;1,0 ; Turn added to every node
 Align style = combo 0 Individual|Group
 Align = check 1 ; Turn nodes so their top faces up
 # Absolute
-Number = num 1 0 50 v p ; Exact number of children
+Number = int 1 0 50 v p ; Exact number of children
 Jumble = num 0 0 1 v ; Random turn for each child
 Sweep = num 1 0 1 v ; Share of a full turn the children spread over
 Roll = num 0 -1 1 v f=0,0;1,0 ; Turn added to the whole group
@@ -63,9 +63,9 @@ Favor splits = num 0 0 1 v x ; Prefer split branch ends
 Align style = combo 1 Individual|Group
 Align = check 1 ; Turn children so their top faces up
 # Absolute Steps
-Steps = num 1 0 50 v ; Number of steps
+Steps = int 1 0 50 v ; Number of steps
 - Per Step
-Number = num 1 0 20 v ; Nodes in each step
+Number = int 1 0 20 v ; Nodes in each step
 Spread = num 0 0 1 v ; How far nodes may slide from their step
 Roll = num 0 -1 1 v ; Turn added per step
 - @
@@ -77,7 +77,7 @@ Align = check 1 ; Turn nodes so their top faces up
 # Phyllotaxy
 - Arrangement
 Style = combo 5 Opposite (distichous)|Opposite (decussate)|Opposite|Alternating (distichous)|Alternating|Whorled ; Botanical leaf arrangement
-Children per node = num 3 1 20 v ; Nodes in each group (Whorled only)
+Children per node = int 3 1 20 v ; Nodes in each group (Whorled only)
 Align style = combo 1 Individual|Group
 Align = check 1 ; Turn nodes so their top faces up
 - Nodes
@@ -87,7 +87,7 @@ Spiral = num 0 -10 10 v ; Extra turn per group (×0.1 turn)
 Limit = int 1000 1 1000 ; Most groups
 # Interval
 Frequency = num 2 0.01 50 v p ; Groups per 10 units of parent
-Count = num 4 0 20 v p ; Nodes in each group
+Count = int 4 0 20 v p ; Nodes in each group
 Sweep = num 1 0 1 v ; Share of a full turn the group spreads over
 Spread = num 0.5 0 1 v ; How far nodes may slide toward the next group
 Spiral = num 0 -10 10 v ; Extra turn per group (×0.1 turn)
@@ -103,25 +103,31 @@ Locality = num 0 0 1 v x ; Concentrate children around the biggest bends
 Align = num 0 0 1 v x ; Keep children level with the ground
 Act = combo 0 Before bend edits|After bend edits x
 # Flood
-Absolute = num 1 0 100 v ; Random nodes anywhere between First and Last
+Absolute = int 1 0 100 v ; Random nodes anywhere between First and Last
 + Relative = num 0 0 100 v ; More nodes, scaled by the parent's length
 # Parent
-Absolute = num 1 0 50 v ; Nodes at the parent's start
+Absolute = int 1 0 50 v ; Nodes at the parent's start
 + Relative = num 0 0 50 v ; More nodes, scaled by the parent's length
+# Urchin
+Count = int 30 0 500 v ; Spikes spread evenly over the ball between Start and End
+Start = num 0 0 1 ; Lowest spike on the ball (0 is the bottom)
+End = num 1 0 1 ; Highest spike on the ball (1 is the top); green curves run from Start (left) to End (right)
+Radius = num 0.5 0 100 v p ; How far from the centre the spikes start; the green curve shapes the ball from Start to End
+Height = num 1 0 5 v ; The ball's height as a share of its radius (1 round, less flattens, more stretches)
 # Boundaries @
 First = num 0 0 1 v p ; Lowest spot on the parent where nodes appear
 Last = num 1 0 1 v p ; Highest spot on the parent where nodes appear
-Clip = num 0.025 0 1 v @Generation:Shared:Boundaries:Clip ; Remove nodes that Position (or its variance) pushes past First/Last by more than this; 0 removes every node outside, 1 keeps them all
+Clip = num 0 0 10 @Generation:Shared:Boundaries:Clip ; Prune this node's instances that start closer than this to one already kept (world units, scaled with the tree); 0 is off
 # Common @
 Active = curve x @Generation:Shared:Active ; Turn the generator on per resolution
 Pass = int 1 1 10 x @Generation:Shared:Pass ; When the generator computes
-Rotation = num 0 -1 1 v @Generation:Shared:Rotation ; Turn all nodes around the parent (variance jumbles them)
+Rotation = num 0 -1 1 v p @Generation:Shared:Rotation ; Turn all nodes around the parent (variance jumbles them; the green curve turns them by where they sit)
 Position = num 0 -1 1 v @Generation:Shared:Position ; Slide all nodes along the parent
-Sink = num 0 -10 10 v ; Push nodes into (or out of) their parent
+Sink = num 0 -10 10 v p ; Push nodes into (or out of) their parent
 Pruning = curve p=0,1;1,1 ; Remove nodes where this curve is under 0.5 (left = First, right = Last)
 # Extend parent @Shared
 Extend parent = combo 0 None|Any|Split 1|Split 2|Skinny|Fat|Breaks only|Bottom ; Grow extra nodes from the parent's open end
-Count = num 1 0 10 v @Generation:Shared:Extend parent:Count ; Nodes at each open end
+Count = int 1 0 10 v @Generation:Shared:Extend parent:Count ; Nodes at each open end
 # Knockout @
 Knockout = num 0 0 1 v ; Remove nodes crowded by their neighbours: higher clears a wider space around each node kept
 # More @
@@ -149,6 +155,7 @@ Start angle = num 0.35 0 1 v p=0,0.981;1,0.735 ; 0 follows the parent, 0.5 is sq
 Start roll = num 0 -1 1 v ; Turn the direction the start angle tilts toward
 Alignment = num 1 0 1 v ; Turn each branch so its top faces up
 Roll = num 0 -1 1 v ; Spin every branch after alignment
+Fold = num 0 -1 1 v p ; Tilt children on opposite sides of the parent like a mirror: positive makes a V, negative an A
 Unify = check 0 ; Mirror nodes on opposite sides so they face the same way
 Weld start = check 0 ; Start on the parent's skin instead of its centre
 # Shape
@@ -162,7 +169,7 @@ Right = num 0 -1 1 v f=0,0;1,1 ; Curl sideways
 Out = num 0 -1 1 v f=0,0;1,1 ; Curl around the outward axis
 - Zigzag
 Intensity = num 0 0 1 v ; Angle of each zig and zag
-Absolute = num 0 0 50 v @Spine:Shape:Zigzag:Segment length:Absolute ; Fewest zigzags
+Absolute = int 0 0 50 v @Spine:Shape:Zigzag:Segment length:Absolute ; Fewest zigzags
 + Relative = num 1 0 10 v @Spine:Shape:Zigzag:Segment length:+ Relative ; More zigzags per unit of length
 # Prune
 Interior = num 0 0 1 v ; Remove branches growing toward the middle of the tree
@@ -180,13 +187,13 @@ Amount = num 0.7 0 5 v p f=0,0;1,1 ; Wander applied after the spine is shaped (c
 Turbulence = num 0.5 0 1 v ; How fast the wander changes
 Smooth = num 0 0 1 v ; Straighten the wander back out
 # @
-Seed = num 15000 0 30000 v ; Change the noise pattern alone
+Seed = int 15000 0 30000 ; Change the noise pattern alone
 ## Jink @Spine:Jink
 Amount = num 0 0 1 v ; Pull the branch toward long straight pieces
-Absolute = num 2 0 20 v ; Fewest straight pieces
+Absolute = int 2 0 20 v ; Fewest straight pieces
 + Relative = num 0.1 0 2 v ; More pieces per unit of length
 Uniformity = num 0.1 0 1 v ; How equal the pieces are
-Seed = num 15000 0 30000 v
+Seed = int 15000 0 30000
 ## Path @Spine:Path
 Amount = num 0 -5 5 v f=0,0.5;1,0.5 ; Sideways shape traced along the spine (draw it in the curve)
 Twist = num 0 -5 5 v f=0,0.5;1,0.5 ; Turn the path's direction along the spine
@@ -195,14 +202,14 @@ Offset = num 0 0 1 v ; Shift where the path starts
 ## Break @Spine:Break
 Chance = num 0 0 1 v p=0,1;1,0.5 ; Chance a branch snaps off
 Spot = num 0.5 0 1 v ; Where along the branch it breaks
-Seed = num 15000 0 30000 v ; Change it to break different branches; the same seed breaks the same ones
+Seed = int 15000 0 30000 ; Change it to break different branches; the same seed breaks the same ones
 ## Bifurcation @Spine:Bifurcation
 Chance = num 0 0 1 v ; Odds a branch splits into two arms (0 none, 1 every branch)
 Placement = num 0.5 0 1 v ; Where along the branch it splits (0 base, 0.5 middle, near 1 tip)
 Offset = num 0 0 1 v ; Randomise the split point up and down the branch
 Ratio = num 0.5 0 1 v ; Length balance of the two arms (0.5 even; 0 or 1 makes one long and one tiny)
 Angle = num 0.6 0 3 v ; How far apart the two arms spread
-Seed = num 15000 0 30000 v ; Change it to split different branches
+Seed = int 15000 0 30000 ; Change it to split different branches
 ## Shape Control
 Style = combo 0 None|Sphere|Enabled geometry forces x
 Position = num 0.75 0 2 v x
@@ -237,8 +244,8 @@ Force ray casts = check 0 x
 Offset = num 1 0 5 v ; Length of the blend, in base radii
 - Spread
 Amount = num 0.1 0 1 v ; Stretch the blend further up the branch
-Upper scale = num 0.25 0 1 v ; How wide the base flares where it meets the parent
-Lower scale = num 0.25 0 1 v x
+Upper scale = num 0.25 0 1 v ; How wide the weld flares on the side facing the parent's tip
+Lower scale = num 0.25 0 1 v ; How wide the weld flares on the side facing the parent's base
 - Blend
 Texture = num 0.75 0 1 v x
 Texture scale = num 1 0 5 v x
@@ -256,7 +263,7 @@ Rotate = num 0 -1 1 v ; Turn the flat side around the branch
 # Splits
 Chance = num 0 0 1 v x
 Balance = num 0.5 0 1 v x
-Seed = num 15000 0 30000 v x
+Seed = int 15000 0 30000 x
 ## Extensions
 # Spine
 Length scale = num 1 0 5 v ; Scale the length of extension nodes
@@ -271,18 +278,23 @@ const UV: &str = r#"
 ## UV Mapping
 Style = combo 0 Unrestricted|U locked [0,1], V unrestricted|U and V locked [0,1] x
 # U
-Absolute = num 1 0 10 v x
+Absolute = num 1 0 10 v ; How many times the picture wraps around the branch
 + Relative = num 1 0 10 v x
-Offset = num 0 0 1 v x
+Offset = num 0 0 1 v ; Turn the picture around the branch
 # V
-Style = combo 1 Absolute|Relative (keep aspect ratio)|Relative x
-Anchor = combo 0 Start|End x
-Scale = num 1 0 10 v x
+Style = combo 1 Absolute|Relative (keep aspect ratio)|Relative ; Absolute: Scale repeats per 10 units. Keep aspect ratio: square repeats (Scale times as many). Relative: Scale repeats over the whole branch
+Anchor = combo 0 Start|End ; Where along the branch the picture starts
+Scale = num 1 0 10 v ; How many times the picture repeats along the branch (see Style)
 Skew correction = num 1 0 1 v x
 Pinch = num 0 0 1 v x
-Offset = num 0 0 1 v x
+Offset = num 0 0 1 v ; Slide the picture along the branch
+# Bend
+Tilt = num 0 -2 2 v ; Skew: the picture slides around the branch by this much per repeat up it
+Twist = num 0 -5 5 v ; Turns of the picture around the branch from base to tip
 # Tiling
-Style = combo 0 Tiling|0-1 patches (choose one)|0-1 patches (use all) x
+Style = combo 0 Tiling|Areas ; Tiling repeats the whole picture. Areas uses the material's UV areas (Materials ▸ UV Areas)
+Area = uvarea @UV Mapping:Tiling:Area ; Which area of the material: All gives each branch one of them
+Fit = combo 0 V tiling|U tiling|UV fixed ; V tiling: the area fits once around and repeats up the branch in proportion. U tiling: it fits the length and repeats around. UV fixed: it fits both
 Optimize segments = check 1 x
 V tolerance = num 0.025 0 1 v x
 "#;
@@ -297,7 +309,7 @@ Source = combo 0 Noise|Material|Displacement ; Material/Displacement maps aren't
 Mapping = combo 0 Use UVs|Fit to geometry ; Fit stretches one noise tile over the whole branch
 U scale = num 1 0.01 20 v ; Noise size around the branch
 V scale = num 1 0.01 20 v ; Noise size along the branch
-Seed = num 15000 0 30000 v
+Seed = int 15000 0 30000
 # Fine
 Amount = num 0 -1 1 v ; Small bumps on top
 Sharpness = curve f=0,0;1,1
@@ -306,14 +318,14 @@ Scale = num 1 0.01 20 v ; Size of the small bumps
 Amount = num 0 0 1 v f=0,1;1,0 ; Creases running along the branch
 Twist = num 0 -5 5 v ; Twist the creases
 Scale = num 2 1 20 v ; Number of creases
-Seed = num 15000 0 30000 v
+Seed = int 15000 0 30000
 # Flares
 Radius = num 0 0 5 v ; How far the root flares push out (× radius)
-Noise scale = num 1 0.1 10 v ; Number of flares
+Noise scale = num 1 0.1 10 v ; Number of flares (1 gives 5, each 1 more adds 3)
 Height = num 0.25 0 1 v ; How far up the branch flares reach
 Pinch = num 0.5 0 1 v ; Tighter flares
 Angle = num 0 -1 1 v ; Turn the flares
-Seed = num 15000 0 30000 v
+Seed = int 15000 0 30000
 "#;
 
 const BRANCH_MATERIAL: &str = r#"
@@ -353,18 +365,17 @@ Offset = num 0 -100 100 v x
 
 const SEGMENTS: &str = r#"
 ## Segments
-Accuracy = int 50 4 200 ; Points used to shape the spine
 Influence = num 1 0 5 v ; Scales how much shaping each point applies
 Scalar = num 1 0.05 5 v ; More or fewer polygons overall
 # Length
 Style = combo 0 Default|Legacy x
-Absolute = num 0 0 100 v ; Fewest rings along the branch
+Absolute = int 0 0 100 v ; Fewest segments along the branch (the spine is shaped with as many points)
 + Relative = num 0.5 0 10 v @Segments:Length: + Relative ; More rings, by the basis below
 Relative basis = combo 1 Length only|Length/radius ratio|Parent's length segments
 Weld scalar = num 1 0 5 v x
 Optimization = num 0 0 1 v ; Drop rings where the branch is nearly straight
 # Radial
-Absolute = num 0 0 64 v ; Fewest sides around the branch
+Absolute = int 0 0 64 v ; Fewest sides around the branch
 + Relative = num 2 0 20 v @Segments:Radial: + Relative ; More sides, by the basis below
 Relative basis = combo 0 Radius|Parent's radial segments
 # Features
@@ -444,7 +455,7 @@ Twist = num 0 -1 1 v f=0,0;1,1 ; Twist along the length
 # Vertex
 Amount = num 0 0 1 v f=0,0;1,1 ; Random wobble of each point
 Noise = num 0.25 0 5 v ; Tightness of the wobble
-Seed = num 15000 0 30000 v
+Seed = int 15000 0 30000
 # Scale
 X = num 1 0 5 v ; Width
 Y = num 1 0 5 v ; Length
@@ -480,23 +491,23 @@ Weight = num 1 0 1 v x
 
 const FROND: &str = r#"
 ## Material
-Frond = mat @Material:Frond:0:Material ; Material from the Materials bar
-Mesh = mesh @Material:Frond:0:Mesh ; Cutout mesh stretched along the parent
-Tint = color @TreeCraft:Tint ; Colour used when the material is Inherited
+Material = mat @Material:Frond:0:Material ; Material from the Materials bar (Source: Material uses its cutout meshes)
+Source = combo 0 Card|Mesh|Material @Material:Frond:Source ; Card: a plain card, full width from end to end (shape it with the Width curve). Mesh: the Mesh below. Material: the material's cutout meshes, one per frond
+Mesh = mesh @Material:Frond:0:Mesh ; Cutout mesh stretched along the stem (only with Source: Mesh)
 Flip = check 1 ; Mirror random fronds
 Two sided = check 0 ; Add a back face (for export)
 ## Shape
 Unification = num 0 0 1 v x
 Gravity = num 0 -1 1 v p f=0,0;1,1 ; Pull the frond's edges down
-Fold = num 0 -1 1 v p ; Fold the two sides toward each other
-Curl = num 0 -1 1 v p f=0,0;1,1 ; Curl the edges in toward the spine
-Roll = num 0 -1 1 v p f=0,0;1,1 ; Turn the frond around its spine
+Fold = num 0 -1 1 v p ; Fold the two halves up (V) or down (A) along the spine
+Twist = num 0 -1 1 v p f=0,0;1,1 @Shape:Curl ; Twist the card along its length (half turns at the tip)
+Roll = num 0 -1 1 v p f=0,0;1,1 ; Roll the whole card around its spine
 # Boundary
 Start = num 0 0 1 v ; Where the frond starts on its stem
 End = num 1 0 1 v ; Where it ends
 # Left-Right Variance
 Amount = num 0 0 1 v ; Let the two sides bend differently
-Seed = num 15000 0 30000 v
+Seed = int 15000 0 30000
 # Scale
 Width = num 1 0 5 v p f ; Width (× the stem's length); the blue curve shapes it along the stem
 Height = num 1 0 5 v ; Length along the stem
@@ -504,16 +515,17 @@ Height = num 1 0 5 v ; Length along the stem
 Alignment = num 0 0 1 v ; Point shading normals along the stem
 Spread = num 0 0 1 v ; Point shading normals away from the stem
 ## Segments
-Accuracy = int 20 2 100 ; Rings along the frond
+# Length
+Absolute = int 0 0 200 ; Segments along the frond (0 follows the stem it grows on)
 # Width
-Absolute = num 20 1 64 v ; Columns across the frond
+Absolute = int 1 1 64 v ; Segments across the frond (1 is a flat card; more let Fold and Curl bend it)
 + Relative = num 1 0 10 v @Segments:Width: + Relative x
 ## Season
 Start offset = num 0 -1 1 v ; Delay this frond's season change
 Time scale = num 1 0.1 5 v
 Drop time = num 1 0 1 v ; Season point where fronds fall
 Gravity = num 0 -1 1 v ; Droop toward autumn
-Curl = num 0 -1 1 v ; Curl toward autumn
+Curl = num 0 -1 1 v ; Twist toward autumn
 Fold = num 0 -1 1 v ; Fold toward autumn
 ## Wind
 Weight = num 1 0 2 v ; How much these fronds flutter in the preview wind
@@ -555,7 +567,7 @@ User data = text x
 Vertex colors = check 0 x
 "#;
 
-pub const MODE_GROUPS: [&str; 10] = ["Classic", "Proportional", "Proportional Steps", "Absolute", "Absolute Steps", "Phyllotaxy", "Interval", "Bifurcation", "Flood", "Parent"];
+pub const MODE_GROUPS: [&str; 11] = ["Classic", "Proportional", "Proportional Steps", "Absolute", "Absolute Steps", "Phyllotaxy", "Interval", "Bifurcation", "Flood", "Parent", "Urchin"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RowKind {
@@ -572,6 +584,8 @@ pub enum RowKind {
     Seasons,
     /// A displacement picture from the Displacements tab.
     DispMap,
+    /// One of the generator's material's UV areas (or All).
+    UvArea,
     Color,
     Seed,
     Curve,
@@ -729,6 +743,7 @@ pub fn parse(text: &str) -> Vec<Section> {
             "types" => row.kind = RowKind::Types,
             "seasons" => row.kind = RowKind::Seasons,
             "dispmap" => row.kind = RowKind::DispMap,
+            "uvarea" => row.kind = RowKind::UvArea,
             "color" => row.kind = RowKind::Color,
             "seed" => row.kind = RowKind::Seed,
             "curve" => row.kind = RowKind::Curve,
@@ -802,7 +817,21 @@ pub fn tabs(kind: Kind) -> &'static [Tab] {
                 mk("Forces", "🧲", &[FORCES]),
             ],
         );
-        m.insert(Kind::Tree as u8, vec![mk("Tree", "🌳", &[TREE])]);
+        // The Tree node's settings in tabs, like a generator's.
+        let (t_global, rest) = TREE.split_once("## Wind").unwrap();
+        let (t_wind, rest) = rest.split_once("## Season").unwrap();
+        let (t_season, rest) = rest.split_once("## Dynamic LOD").unwrap();
+        let (t_lod, t_export) = rest.split_once("## Geometry").unwrap();
+        m.insert(
+            Kind::Tree as u8,
+            vec![
+                mk("Global", "🌐", &[t_global]),
+                mk("Wind", "🌬", &["## Wind", t_wind]),
+                mk("Season", "🍂", &["## Season", t_season]),
+                mk("LOD", "📶", &["## Dynamic LOD", t_lod]),
+                mk("Export", "📤", &["## Geometry", t_export]),
+            ],
+        );
         m
     });
     &all[&(kind.spec_base() as u8)]
@@ -880,8 +909,9 @@ mod tests {
         assert!(r.var && r.parent);
         assert_eq!(default(Kind::Branch, "Generation:Interval:Count"), 4.0);
         let c = row(Kind::Branch, "Generation:Shared:Boundaries:Clip").unwrap();
-        assert!(c.var && (c.def - 0.025).abs() < 1e-6);
-        assert!(row(Kind::Branch, "UV Mapping:U:Absolute").unwrap().inert);
+        assert!(c.def == 0.0, "Clip is a spacing, off by default");
+        assert!(!row(Kind::Branch, "UV Mapping:U:Absolute").unwrap().inert, "UV mapping works now");
+        assert!(row(Kind::Branch, "UV Mapping:Tiling:Area").is_some_and(|r| r.kind == RowKind::UvArea));
         match &row(Kind::Branch, "Skin:Type").unwrap().kind {
             RowKind::Combo(o) => assert_eq!(o.len(), 4),
             _ => panic!(),
